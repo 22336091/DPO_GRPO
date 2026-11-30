@@ -1,5 +1,7 @@
 import math
 from collections import Counter
+from functools import cache
+from inspect import getsource
 from time import perf_counter
 
 import torch
@@ -67,6 +69,32 @@ def online_reward(completions, gold, **kwargs):
     return [score(text, expected)["reward"] for text, expected in zip(completions, gold, strict=True)]
 
 
+@cache
+def batched_grpo_rollout():
+    # TRL 0.19.1 has no hook for extracting the valid token IDs from a rollout.
+    upstream = GRPOTrainer._generate_and_score_completions
+    source = getsource(upstream)
+    old = """        completion_ids_list = [
+            [id.item() for id, m in zip(row, mask_row) if m] for row, mask_row in zip(completion_ids, completion_mask)
+        ]"""
+    new = """        completion_ids_list = [
+            [token for token, keep in zip(ids, mask) if keep]
+            for ids, mask in zip(completion_ids.tolist(), completion_mask.tolist())
+        ]"""
+    if source.count(old) != 1:
+        raise RuntimeError("GRPO token batching expects the rollout implementation from TRL 0.19.1")
+
+    # Bind the patched method to TRL's class and globals so its zero-argument super() still resolves correctly.
+    namespace = {}
+    binding = (
+        "def bind_rollout(__class__):\n"
+        + source.replace(old, new)
+        + "    return _generate_and_score_completions\n"
+    )
+    exec(compile(binding, "<TRL GRPO rollout with batched token reads>", "exec"), upstream.__globals__, namespace)
+    return namespace["bind_rollout"](GRPOTrainer)
+
+
 class LoggedGRPO(TokenCounter, GRPOTrainer):
     def __init__(self, *args, output_dir, **kwargs):
         self.run_path = output_dir
@@ -79,13 +107,14 @@ class LoggedGRPO(TokenCounter, GRPOTrainer):
 
     def _generate_and_score_completions(self, inputs):
         started = perf_counter()
+        rollout = batched_grpo_rollout()
         model = self.accelerator.unwrap_model(self.model)
         # Qwen suppresses the generation cache while checkpointing is active in train mode.
         checkpointing = model.is_gradient_checkpointing
         if checkpointing:
             model.gradient_checkpointing_disable()
         try:
-            output = super()._generate_and_score_completions(inputs)
+            output = rollout(self, inputs)
         finally:
             if checkpointing:
                 model.gradient_checkpointing_enable(self.args.gradient_checkpointing_kwargs)
