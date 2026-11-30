@@ -1,0 +1,8 @@
+trl==0.19.1
+transformers==4.53.3
+peft==0.16.0
+accelerate==1.8.1
+datasets==3.6.0
+huggingface-hub==0.33.4
+numpy==2.2.6
+matplotlib==3.10.3

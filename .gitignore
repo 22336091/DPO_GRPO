@@ -1,0 +1,5 @@
+/.cache/
+/data/
+/outputs/
+__pycache__/
+/.vscode/

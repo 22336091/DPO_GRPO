@@ -1,0 +1,303 @@
+import math
+from collections import Counter
+from time import perf_counter
+
+import torch
+from datasets import Dataset
+from peft import LoraConfig, get_peft_model
+from transformers import TrainerCallback, set_seed
+from trl import DPOConfig, DPOTrainer, GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
+
+from .common import checkpoint_hash, dump_json, prompt_for, score, write_row
+from .runtime import check_prompt_lengths, measure, model_at, precision, record_completion, tokenizer_at
+
+
+class TrainingLog(TrainerCallback):
+    def __init__(self, path):
+        self.path = path
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        with self.path.open("a", encoding="utf-8") as stream:
+            write_row(stream, {"step": state.global_step, **(logs or {})})
+
+    def on_pre_optimizer_step(self, args, state, control, model=None, **kwargs):
+        finite = [torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None]
+        if finite and not torch.stack(finite).all().item():
+            raise FloatingPointError(f"Nonfinite gradient at optimizer step {state.global_step + 1}")
+
+
+class TokenCounter:
+    def __init__(self, *args, **kwargs):
+        self.training_tokens = 0
+        super().__init__(*args, **kwargs)
+
+    def compute_loss(self, model, inputs, *args, **kwargs):
+        if model.training:
+            if "attention_mask" in inputs:
+                masks = (inputs["attention_mask"],)
+            elif "chosen_attention_mask" in inputs:
+                masks = (inputs["prompt_attention_mask"], inputs["prompt_attention_mask"],
+                         inputs["chosen_attention_mask"], inputs["rejected_attention_mask"])
+            else:
+                masks = (inputs["prompt_mask"], inputs["completion_mask"])
+            self.training_tokens += sum(int(mask.sum().item()) for mask in masks)
+        loss = super().compute_loss(model, inputs, *args, **kwargs)
+        scalar = loss[0] if isinstance(loss, tuple) else loss
+        if not torch.isfinite(scalar).all().item():
+            raise FloatingPointError(f"Nonfinite loss at step {self.state.global_step}")
+        return loss
+
+
+class CountedSFT(TokenCounter, SFTTrainer):
+    pass
+
+
+class SampledDPO(TokenCounter, DPOTrainer):
+    @staticmethod
+    def tokenize_row(features, processing_class, max_prompt_length, max_completion_length, add_special_tokens):
+        # Reuse the sampled tokens, including EOS only if it was generated.
+        return {
+            "prompt_input_ids": processing_class(features["prompt"], add_special_tokens=False)["input_ids"],
+            "chosen_input_ids": features["chosen_ids"],
+            "rejected_input_ids": features["rejected_ids"],
+        }
+
+
+def online_reward(completions, gold, **kwargs):
+    return [score(text, expected)["reward"] for text, expected in zip(completions, gold, strict=True)]
+
+
+class LoggedGRPO(TokenCounter, GRPOTrainer):
+    def __init__(self, *args, output_dir, **kwargs):
+        self.run_path = output_dir
+        self.seen_ids = []
+        self.histogram = Counter()
+        self.generated_tokens = 0
+        self.truncated = 0
+        self.rollout_seconds = 0.0
+        super().__init__(*args, **kwargs)
+
+    def _generate_and_score_completions(self, inputs):
+        started = perf_counter()
+        model = self.accelerator.unwrap_model(self.model)
+        # Qwen suppresses the generation cache while checkpointing is active in train mode.
+        checkpointing = model.is_gradient_checkpointing
+        if checkpointing:
+            model.gradient_checkpointing_disable()
+        try:
+            output = super()._generate_and_score_completions(inputs)
+        finally:
+            if checkpointing:
+                model.gradient_checkpointing_enable(self.args.gradient_checkpointing_kwargs)
+        tokenizer = self.processing_class
+        masks = output["completion_mask"].tolist()
+        tokens = output["completion_ids"].tolist()
+        advantages = output["advantages"].tolist()
+        size = self.num_generations
+        with (self.run_path / "groups.jsonl").open("a", encoding="utf-8") as stream:
+            for start in range(0, len(inputs), size):
+                group = inputs[start:start + size]
+                ids = {row["sample_id"] for row in group}
+                if len(group) != size or len(ids) != 1:
+                    raise ValueError("GRPO sampler did not return a complete same-question group")
+                question_id = group[0]["sample_id"]
+                gold = group[0]["gold"]
+                completions = [
+                    record_completion(tokenizer, [token for token, keep in zip(tokens[i], masks[i]) if keep],
+                                      gold, self.max_completion_length)
+                    for i in range(start, start + size)
+                ]
+                count = sum(row["reward"] for row in completions)
+                actual = advantages[start:start + size]
+                if count in (0, size):
+                    expected = [0.0] * size
+                else:
+                    mean = count / size
+                    std = math.sqrt(count * (size - count) / (size * (size - 1)))
+                    expected = [(row["reward"] - mean) / (std + 1e-4) for row in completions]
+                if any(abs(a - b) > 1e-5 for a, b in zip(actual, expected, strict=True)):
+                    raise ValueError("GRPO advantages disagree with the shared verifier")
+                self.seen_ids.append(question_id)
+                self.histogram[count] += 1
+                self.generated_tokens += sum(row["generated_tokens"] for row in completions)
+                self.truncated += sum(row["truncated"] for row in completions)
+                write_row(stream, {
+                    "step": self.state.global_step, "id": question_id, "gold": gold,
+                    "correct_count": count, "advantages": actual, "completions": completions,
+                })
+        self.rollout_seconds += perf_counter() - started
+        return output
+
+
+def shared_args(args, config, dtype):
+    return {
+        "output_dir": str(args.out / "trainer"),
+        "num_train_epochs": args.epochs,
+        "seed": config["seed"], "data_seed": config["seed"],
+        "optim": "adamw_torch", "adam_beta1": 0.9, "adam_beta2": 0.999, "adam_epsilon": 1e-8,
+        "weight_decay": 0.0, "lr_scheduler_type": "constant_with_warmup", "warmup_ratio": 0.05,
+        "max_grad_norm": 1.0, "gradient_checkpointing": True,
+        "gradient_checkpointing_kwargs": {"use_reentrant": False},
+        "bf16": dtype == torch.bfloat16, "fp16": dtype == torch.float16,
+        "save_strategy": "epoch", "logging_steps": 1, "logging_nan_inf_filter": False,
+        "report_to": "none",
+    }
+
+
+def sft_data(rows, tokenizer, config):
+    prompts = check_prompt_lengths(rows, tokenizer, config["max_prompt_length"])
+    result = []
+    for row, prompt in zip(rows, prompts, strict=True):
+        completion = tokenizer.encode(row["completion"], add_special_tokens=False)
+        eos = tokenizer.eos_token_id
+        if eos in completion:
+            raise ValueError(f"Embedded EOS in demonstration {row['id']}")
+        completion.append(eos)
+        ids = prompt + completion
+        if len(ids) > config["max_sequence_length"]:
+            raise ValueError(f"{row['id']} has {len(ids)} tokens. Raise max_sequence_length before training.")
+        result.append({"input_ids": ids, "labels": [-100] * len(prompt) + completion})
+    return Dataset.from_list(result)
+
+
+def sft_collator(pad_id):
+    def collate(rows):
+        length = max(len(row["input_ids"]) for row in rows)
+        padding = [length - len(row["input_ids"]) for row in rows]
+        return {
+            "input_ids": torch.tensor([row["input_ids"] + [pad_id] * n for row, n in zip(rows, padding)]),
+            "attention_mask": torch.tensor([[1] * len(row["input_ids"]) + [0] * n for row, n in zip(rows, padding)]),
+            "labels": torch.tensor([row["labels"] + [-100] * n for row, n in zip(rows, padding)]),
+        }
+    return collate
+
+
+@torch.inference_mode()
+def probe_logits(model, tokenizer, question):
+    tokens = tokenizer(prompt_for(question), return_tensors="pt", add_special_tokens=False).to(model.device)
+    if len(tokens.input_ids[0]) == 0:
+        raise ValueError("Empty probe")
+    return model(**tokens, use_cache=False).logits[0, -1].float().cpu()
+
+
+def train(args, config, rows, probe, pairs=None):
+    dtype = precision()
+    set_seed(config["seed"])
+    method = args.command
+    parent = args.model if method == "sft" else args.sft
+    tokenizer = tokenizer_at(parent)
+    model = model_at(parent, tokenizer, dtype)
+    model.config.use_cache = False
+    model = get_peft_model(model, LoraConfig(task_type="CAUSAL_LM", **config["lora"]))
+    options = shared_args(args, config, dtype)
+    callbacks = [TrainingLog(args.out / "train.jsonl")]
+    settings = config[method]
+    stats = {
+        "method": method, "seed": config["seed"], "question_count": len(rows),
+        "phases": {}, "question_ids": [row["id"] for row in rows],
+        "parent_sha": None if method == "sft" else checkpoint_hash(parent),
+        "trainable_parameters": model.get_nb_trainable_parameters()[0],
+        "precision": str(dtype),
+    }
+    if method == "sft":
+        trainer = CountedSFT(
+            model=model, processing_class=tokenizer, callbacks=callbacks,
+            args=SFTConfig(**options, **settings, max_length=config["max_sequence_length"],
+                           dataset_kwargs={"skip_prepare_dataset": True}),
+            train_dataset=sft_data(rows, tokenizer, config), data_collator=sft_collator(tokenizer.pad_token_id),
+        )
+    elif method == "dpo":
+        by_id = {row["id"]: row for row in rows}
+        if not pairs or len({pair["id"] for pair in pairs}) != len(pairs):
+            raise ValueError("Expected at least one unique pair; inspect offline sampling metrics")
+        for pair in pairs:
+            row = by_id[pair["id"]]
+            if pair["checkpoint_sha"] != stats["parent_sha"] or pair["prompt"] != prompt_for(row["question"]):
+                raise ValueError(f"Pair provenance mismatch for {pair['id']}")
+            length = len(tokenizer.encode(pair["prompt"], add_special_tokens=False))
+            for field, label in (("chosen", 1), ("rejected", 0)):
+                ids = pair[f"{field}_ids"]
+                if length > config["max_prompt_length"] or length + len(ids) > config["max_sequence_length"]:
+                    raise ValueError(f"Pair exceeds token limits for {pair['id']}")
+                decoded = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                if decoded != pair[field] or score(decoded, row["gold"])["reward"] != label:
+                    raise ValueError(f"Pair scores changed for {pair['id']}")
+        trainer = SampledDPO(
+            model=model, processing_class=tokenizer, callbacks=callbacks, ref_model=None,
+            args=DPOConfig(**options, **settings, loss_type="sigmoid",
+                           max_prompt_length=config["max_prompt_length"], max_length=config["max_sequence_length"]),
+            train_dataset=Dataset.from_list([
+                {key: pair[key] for key in ("prompt", "chosen", "rejected", "chosen_ids", "rejected_ids")}
+                for pair in pairs
+            ]),
+        )
+        stats["pair_count"] = len(pairs)
+    else:
+        check_prompt_lengths(rows, tokenizer, config["max_prompt_length"])
+        generation_batch = settings["per_device_train_batch_size"] * settings["gradient_accumulation_steps"]
+        size = config["num_generations"]
+        if size < 2 or generation_batch % size or len(rows) % (generation_batch // size):
+            raise ValueError("GRPO needs full generation batches. Adjust the prefix, group size or batch.")
+        trainer = LoggedGRPO(
+            model=model, processing_class=tokenizer, callbacks=callbacks, output_dir=args.out,
+            reward_funcs=online_reward,
+            args=GRPOConfig(
+                **options, **settings, use_vllm=False, shuffle_dataset=False,
+                num_generations=size, num_iterations=1, generation_batch_size=generation_batch,
+                max_prompt_length=config["max_prompt_length"], max_completion_length=config["max_completion_length"],
+                temperature=config["temperature"], top_p=config["top_p"], top_k=config["top_k"],
+                scale_rewards=True, loss_type="grpo", mask_truncated_completions=False,
+            ),
+            train_dataset=Dataset.from_list([
+                {"sample_id": row["id"], "prompt": prompt_for(row["question"]), "gold": row["gold"]} for row in rows
+            ]),
+        )
+        trainer.generation_config.use_cache = True
+        trainer.generation_config.eos_token_id = tokenizer.eos_token_id
+        trainer.generation_config.pad_token_id = tokenizer.pad_token_id
+
+    dump_json(args.out / "trainer_args.json", trainer.args.to_dict())
+    if method != "sft":
+        if trainer.ref_model is not None:
+            raise ValueError("Expected TRL to use the adapter-disabled SFT as its reference")
+        trainer.model.eval()
+        active = probe_logits(trainer.model, tokenizer, probe["question"])
+        with trainer.model.disable_adapter():
+            reference = probe_logits(trainer.model, tokenizer, probe["question"])
+        stats["initial_adapter_reference_max_logit_delta"] = (active - reference).abs().max().item()
+        torch.testing.assert_close(active, reference, atol=1e-5, rtol=1e-5)
+    with measure(stats["phases"], "optimization" if method != "grpo" else "online_generation_and_training"):
+        trainer.train()
+    stats["optimizer_steps"] = trainer.state.global_step
+    first_log = next((row for row in trainer.state.log_history if "loss" in row), {})
+    if method == "dpo":
+        stats["first_logged_loss"] = first_log.get("loss")
+    elif method == "grpo":
+        stats["first_logged_kl"] = first_log.get("kl")
+    stats["policy_training_tokens"] = trainer.training_tokens
+    if method == "grpo":
+        if trainer.seen_ids != stats["question_ids"] * args.epochs:
+            raise ValueError("Online sample IDs do not match the ordered shared question list")
+        stats.update(
+            group_count=len(trainer.seen_ids), group_reward_histogram=trainer.histogram,
+            generated_answers=len(trainer.seen_ids) * config["num_generations"],
+            generated_tokens=trainer.generated_tokens, truncated=trainer.truncated,
+            rollout_scoring_reference_wall_seconds=trainer.rollout_seconds,
+        )
+
+    target = args.out / ("model" if method == "sft" else "adapter")
+    if method == "sft":
+        model.eval()
+        before = probe_logits(model, tokenizer, probe["question"])
+        merged = model.merge_and_unload(safe_merge=True)
+        after = probe_logits(merged, tokenizer, probe["question"])
+        stats["merge_probe"] = {
+            "id": probe["id"], "max_next_token_logit_delta": (before - after).abs().max().item(),
+            "same_greedy_next_token": before.argmax().item() == after.argmax().item(),
+        }
+        merged.save_pretrained(target, safe_serialization=True)
+        tokenizer.save_pretrained(target)
+    else:
+        trainer.save_model(str(target))
+    stats["checkpoint_sha"] = checkpoint_hash(target)
+    dump_json(args.out / "metrics.json", stats)
