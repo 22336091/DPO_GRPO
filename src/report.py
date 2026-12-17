@@ -36,6 +36,27 @@ def get_cost(run):
     )
 
 
+def prediction_metrics(group, ids, count):
+    if sorted(group) != ids or any(set(item["sample"]) != set(range(count)) for item in group.values()):
+        raise ValueError("Evaluations disagree on question coverage or sample count")
+    greedy = [group[id_]["greedy"][0] for id_ in ids]
+    sampled = [list(group[id_]["sample"].values()) for id_ in ids]
+    all_rows = greedy + [completion for answers in sampled for completion in answers]
+    success_counts = np.array([sum(row["reward"] for row in answers) for answers in sampled])
+    values = np.column_stack(([row["reward"] for row in greedy], success_counts / count, success_counts > 0))
+    correct, passed_one, passed_k = values.mean(axis=0)
+    valid = sum(row["format_valid"] for row in greedy)
+    scores = {
+        "greedy_pass_rate": float(correct), "greedy_format_rate": valid / len(ids),
+        "accuracy_when_valid": sum(row["reward"] for row in greedy) / valid if valid else None,
+        "sample_pass_at_1": float(passed_one), f"pass_at_{count}": float(passed_k),
+        "mean_completion_tokens": sum(row["generated_tokens"] for row in all_rows) / len(all_rows),
+        "truncation_rate": sum(row["truncated"] for row in all_rows) / len(all_rows),
+        "invalid_gold_questions": sum(row["gold_invalid"] for row in greedy),
+    }
+    return scores, values, all_rows
+
+
 def aggregate(args, config):
     evaluations = {"sft": args.sft_eval, "dpo": args.dpo_eval, "grpo": args.grpo_eval}
     runs = {"sft": [args.sft_run], "dpo": [args.pairs, args.dpo_run], "grpo": [args.grpo_run]}
@@ -59,26 +80,13 @@ def aggregate(args, config):
     count = config["num_generations"]
     results, values = [], {}
     for method, group in groups.items():
-        if sorted(group) != ids or any(set(item["sample"]) != set(range(count)) for item in group.values()):
-            raise ValueError("Evaluations disagree on question coverage or sample count")
-        greedy = [group[id_]["greedy"][0] for id_ in ids]
-        sampled = [list(group[id_]["sample"].values()) for id_ in ids]
-        all_rows = greedy + [completion for answers in sampled for completion in answers]
-        success_counts = np.array([sum(row["reward"] for row in answers) for answers in sampled])
-        values[method] = np.column_stack(([row["reward"] for row in greedy], success_counts / count, success_counts > 0))
-        correct, passed_one, passed_k = values[method].mean(axis=0)
-        valid = sum(row["format_valid"] for row in greedy)
+        scores, values[method], all_rows = prediction_metrics(group, ids, count)
         costs = [get_cost(run) for run in runs[method]]
         method_metrics = read_json(runs[method][-1] / "metrics.json")
         sampling_metrics = pair_metrics if method == "dpo" else method_metrics
         results.append({
             "method": method, "seed": method_metrics["seed"], "split": next(iter(splits)), "questions": len(ids),
-            "greedy_pass_rate": float(correct), "greedy_format_rate": valid / len(ids),
-            "accuracy_when_valid": sum(row["reward"] for row in greedy) / valid if valid else None,
-            "sample_pass_at_1": float(passed_one), f"pass_at_{count}": float(passed_k),
-            "mean_completion_tokens": sum(row["generated_tokens"] for row in all_rows) / len(all_rows),
-            "truncation_rate": sum(row["truncated"] for row in all_rows) / len(all_rows),
-            "invalid_gold_questions": sum(row["gold_invalid"] for row in greedy),
+            **scores,
             "alignment_generated_answers": sampling_metrics.get("generated_answers", 0),
             "alignment_generated_tokens": sampling_metrics.get("generated_tokens", 0),
             "optimizer_steps": method_metrics["optimizer_steps"],
@@ -120,6 +128,19 @@ def aggregate(args, config):
         "relative_gpu_hour_gap": relative_gap("train_gpu_hours"),
     })
     if next(iter(splits)) == "validation":
+        if dpo_metrics.get("validation_steps"):
+            curve = []
+            checkpoints = [(step, args.dpo_run / f"validation-step-{step}") for step in dpo_metrics["validation_steps"]]
+            checkpoints.append((dpo_metrics["optimizer_steps"], args.dpo_eval))
+            for step, path in checkpoints:
+                scores, _, _ = prediction_metrics(predictions(path), ids, count)
+                seconds = read_json(path / "metrics.json")["phases"]["evaluation"]["wall_seconds"]
+                curve.append({"step": step, "validation_seconds": seconds, **scores})
+            with (args.out / "dpo_validation.csv").open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(curve[0]))
+                writer.writeheader()
+                writer.writerows(curve)
+
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt

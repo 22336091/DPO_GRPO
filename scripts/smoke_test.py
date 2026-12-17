@@ -63,20 +63,27 @@ def check(root, gpus):
         assert sft["global_batch_size"] == 16 and sft["policy_training_tokens"] == 800
     logs = read_rows(root / "sft/logs/train.jsonl")
     assert sum("loss" in line for line in logs) == sft["optimizer_steps"]
-    sampled = stage("pairs", "sampled", "--sft", model)
-    assert len(read_rows(root / "sampled/candidates.jsonl")) == len(rows) * 4
+    sampled = stage("pairs", "sampled", "--sft", model, "--rounds", "6")
+    candidates = read_rows(root / "sampled/candidates.jsonl")
+    assert len(candidates) == len({r["candidate_id"] for r in candidates}) == len(rows) * 6 * 4
+    assert sampled["group_count"] == len(rows) * 6
     # A random model may have zero correct answers. Test DPO with a separate, known pair fixture.
     pairs = root / "fixture"
     pairs.mkdir()
     dump_json(pairs / "run.json", read_json(root / "sampled/run.json"))
     write_rows(pairs / "pairs.jsonl", [
-        dict(id=r["id"], prompt=prompt_for(r["question"]), checkpoint_sha=sft["checkpoint_sha"],
+        dict(id=r["id"], round=number, prompt=prompt_for(r["question"]), checkpoint_sha=sft["checkpoint_sha"],
              chosen="#### 2", rejected="#### 3", chosen_ids=[3, 5, 1], rejected_ids=[3, 6, 1])
-        for r in rows
+        for number in range(1, 7) for r in rows[:16]
     ])
-    dump_json(pairs / "metrics.json", {**sampled, "pair_count": len(rows)})
-    dpo = stage("dpo", "dpo", "--sft", model, "--pairs", pairs)
-    assert dpo["optimizer_steps"] > 0
+    dump_json(pairs / "metrics.json", {**sampled, "pair_count": 96})
+    dpo = stage("dpo", "dpo", "--sft", model, "--pairs", pairs, "--validate-thirds")
+    assert len(dpo["validation_steps"]) == 2
+    for step in dpo["validation_steps"]:
+        path = root / "dpo" / f"validation-step-{step}"
+        assert len(read_rows(path / "predictions.jsonl")) == 25
+        assert read_json(path / "metrics.json")["phases"]["evaluation"]["wall_seconds"] > 0
+    assert list(dpo["phases"]) == ["optimization"]
     grpo = stage("grpo", "grpo", "--sft", model)
     assert grpo["group_count"] == len(rows)
     groups = read_rows(root / "grpo/groups.jsonl")
@@ -96,6 +103,7 @@ def check(root, gpus):
     subprocess.run([sys.executable, "-m", "src", "--config", root / "config.json", "aggregate",
                     "--pairs", pairs, "--out", root / "report", *report_args], check=True)
     assert len((root / "report/results.csv").read_text().splitlines()) == 4
+    assert len((root / "report/dpo_validation.csv").read_text().splitlines()) == 4
     print("GPU smoke test passed", gpus)
 
 

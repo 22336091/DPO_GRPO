@@ -1,7 +1,9 @@
 import random
 from collections import Counter
+from contextlib import nullcontext
 from time import perf_counter
 
+import torch
 from peft import PeftModel
 from transformers import set_seed
 
@@ -32,6 +34,17 @@ def batch_groups(out, model, tokenizer, rows, config, count, sample, *, stage):
     return ((row, group["answers"]) for row, group in zip(rows, groups, strict=True))
 
 
+def sampling_groups(args, model, tokenizer, rows, config):
+    for number in range(1, args.rounds + 1):
+        if parallel.rank() == 0:
+            print(f"DPO sampling round {number}/{args.rounds}", flush=True)
+        groups = batch_groups(args.out, model, tokenizer, rows, config, config["num_generations"], True, stage="dpo")
+        for row, answers in groups:
+            yield number, row, answers
+        # Rank zero must finish merging and removing shards before the next round.
+        parallel.barrier()
+
+
 def sample_pairs(args, config, rows):
     dtype = precision()
     set_seed(config["seed"] + parallel.rank())
@@ -47,17 +60,17 @@ def sample_pairs(args, config, rows):
     pairing_seconds = 0.0
     model = model_at(args.sft, tokenizer, dtype).cuda().eval()
     with measure(stats["phases"], "offline_sampling_scoring_pairing"):
-        groups = batch_groups(args.out, model, tokenizer, rows, config, count, True, stage="dpo")
-        if parallel.rank() != 0:
-            return
-        with (args.out / "candidates.jsonl").open("w", encoding="utf-8") as candidates, \
-             (args.out / "pairs.jsonl").open("w", encoding="utf-8") as destination:
-            for row, answers in groups:
+        groups = sampling_groups(args, model, tokenizer, rows, config)
+        def writer(name):
+            return (args.out / name).open("w", encoding="utf-8") if parallel.rank() == 0 else nullcontext()
+
+        with writer("candidates.jsonl") as candidates, writer("pairs.jsonl") as destination:
+            for number, row, answers in groups:
                 for index, answer in enumerate(answers):
-                    answer["candidate_id"] = f"{row['id']}:{index}"
+                    answer["candidate_id"] = f"{row['id']}:{number}:{index}"
                     generated_tokens += answer["generated_tokens"]
                     truncated += answer["truncated"]
-                    write_row(candidates, {"id": row["id"], "gold": row["gold"], **answer})
+                    write_row(candidates, {"round": number, "id": row["id"], "gold": row["gold"], **answer})
                 pairing_started = perf_counter()
                 positive = [answer for answer in answers if answer["reward"]]
                 negative = [answer for answer in answers if not answer["reward"]]
@@ -67,7 +80,7 @@ def sample_pairs(args, config, rows):
                     length_delta += chosen["generated_tokens"] - rejected["generated_tokens"]
                     negative_bad_format += not rejected["format_valid"]
                     pair = {
-                        "id": row["id"], "prompt": prompt_for(row["question"]), "gold": row["gold"],
+                        "round": number, "id": row["id"], "prompt": prompt_for(row["question"]), "gold": row["gold"],
                         "chosen": chosen["completion"], "rejected": rejected["completion"],
                         "chosen_ids": chosen["token_ids"], "rejected_ids": rejected["token_ids"],
                         "candidate_ids": [chosen["candidate_id"], rejected["candidate_id"]],
@@ -76,14 +89,19 @@ def sample_pairs(args, config, rows):
                     pairs.append(pair)
                     write_row(destination, pair)
                 pairing_seconds += perf_counter() - pairing_started
+    if parallel.rank() != 0:
+        return
     with (args.out / "pair_review.jsonl").open("w", encoding="utf-8") as stream:
         for row in rng.sample(pairs, min(50, len(pairs))):
             write_row(stream, row)
     stats.update(
         question_ids=[row["id"] for row in rows], pair_count=len(pairs),
+        sampling_rounds=args.rounds, group_count=len(rows) * args.rounds,
+        pairs_per_round=Counter(pair["round"] for pair in pairs),
+        unique_pair_count=len({(p["id"], p["chosen"], p["rejected"]) for p in pairs}),
         cpu_pairing_wall_seconds=pairing_seconds,
-        mixed_group_rate=len(pairs) / len(rows), group_reward_histogram=histogram,
-        generated_answers=len(rows) * count, generated_tokens=generated_tokens, truncated=truncated,
+        mixed_group_rate=len(pairs) / (len(rows) * args.rounds), group_reward_histogram=histogram,
+        generated_answers=len(rows) * args.rounds * count, generated_tokens=generated_tokens, truncated=truncated,
         mean_chosen_minus_rejected_tokens=length_delta / len(pairs) if pairs else None,
         rejected_invalid_format_rate=negative_bad_format / len(pairs) if pairs else None,
     )
@@ -109,17 +127,25 @@ def evaluate(args, config, rows):
              "adapter_sha": adapter_sha, "phases": {}}
 
     with measure(stats["phases"], "evaluation"):
-        for mode, count in (("greedy", 1), ("sample", config["num_generations"])):
-            set_seed(config["eval_seed"] + parallel.rank())
-            groups = batch_groups(args.out, model, tokenizer, rows, config, count, mode == "sample", stage="eval")
-            if parallel.rank() != 0:
-                continue
-            with (args.out / "predictions.jsonl").open("a", encoding="utf-8") as stream:
-                for row, completions in groups:
-                    for index, completion in enumerate(completions):
-                        write_row(stream, {
-                            "id": row["id"], "question": row["question"], "gold": gold_for(row),
-                            "mode": mode, "sample_index": index, **completion,
-                        })
+        predict(args.out, model, tokenizer, rows, config)
     if parallel.rank() == 0:
         dump_json(args.out / "metrics.json", stats)
+
+
+def predict(out, model, tokenizer, rows, config):
+    for mode, count in (("greedy", 1), ("sample", config["num_generations"])):
+        # Generation samples with the local PyTorch generator only.
+        seed = config["eval_seed"] + parallel.rank()
+        torch.random.default_generator.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed(seed)
+        groups = batch_groups(out, model, tokenizer, rows, config, count, mode == "sample", stage="eval")
+        if parallel.rank() != 0:
+            continue
+        with (out / "predictions.jsonl").open("a", encoding="utf-8") as stream:
+            for row, completions in groups:
+                for index, completion in enumerate(completions):
+                    write_row(stream, {
+                        "id": row["id"], "question": row["question"], "gold": gold_for(row),
+                        "mode": mode, "sample_index": index, **completion,
+                    })

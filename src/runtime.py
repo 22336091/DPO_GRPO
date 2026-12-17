@@ -82,17 +82,32 @@ def generate(model, tokenizer, rows, config, count, sample):
 
 @contextmanager
 def measure(summary, phase):
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    parallel.barrier()
-    start = perf_counter()
-    yield
-    torch.cuda.synchronize()
-    wall, allocated, reserved = parallel.reduce_values([
-        perf_counter() - start,
-        torch.cuda.max_memory_allocated() / 2**30,
-        torch.cuda.max_memory_reserved() / 2**30,
-    ], "MAX")
+    elapsed = allocated = reserved = 0.0
+
+    def start_segment():
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        parallel.barrier()
+        return perf_counter()
+
+    def stop_segment():
+        nonlocal elapsed, allocated, reserved
+        torch.cuda.synchronize()
+        elapsed += perf_counter() - start
+        allocated = max(allocated, torch.cuda.max_memory_allocated() / 2**30)
+        reserved = max(reserved, torch.cuda.max_memory_reserved() / 2**30)
+
+    @contextmanager
+    def pause():
+        nonlocal start
+        stop_segment()
+        yield
+        start = start_segment()
+
+    start = start_segment()
+    yield pause
+    stop_segment()
+    wall, allocated, reserved = parallel.reduce_values([elapsed, allocated, reserved], "MAX")
     summary[phase] = {
         "wall_seconds": wall, "gpu_hours": wall * parallel.world_size() / 3600,
         "gpu_count": parallel.world_size(),

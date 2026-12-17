@@ -1,19 +1,46 @@
-# 首次运行时准备数据
-if [ ! -f data/gsm8k/manifest.json ]; then
-    bash scripts/prepare.sh
-fi
+for seed in 43 44; do
+    cfg="configs/main_seed${seed}.json"
+    base="outputs/main_seed${seed}"
+    out="outputs/budget_dpo_seed${seed}"
 
-# 四卡训练
-bash scripts/train.sh --gpus 0,1,2,3
+    echo "========== DPO-C Seed $seed =========="
 
-# 四卡评测
-bash scripts/evaluate.sh --gpus 0,1,2,3
+    # 1. 六轮离线采样
+    python -m src --config "$cfg" pairs \
+        --gpus 0,1,2,3 \
+        --sft "$base/sft/model" \
+        --rounds 6 \
+        --out "$out/pairs"
 
-# 汇总结果
-bash scripts/score.sh validation
+    # 2. DPO训练1个epoch，期间执行两次验证
+    python -m src --config "$cfg" dpo \
+        --gpus 0,1,2,3 \
+        --sft "$base/sft/model" \
+        --pairs "$out/pairs" \
+        --epochs 1 \
+        --validate-thirds \
+        --out "$out/dpo"
 
-# 官方测试集评测
-bash scripts/evaluate.sh --allow-test --gpus 0,1,2,3
+    # 3. 最终验证集评测
+    python -m src --config "$cfg" evaluate \
+        --gpus 0,1,2,3 \
+        --split validation \
+        --method dpo \
+        --sft "$base/sft/model" \
+        --adapter "$out/dpo/adapter" \
+        --out "$out/validation-dpo"
 
-# 汇总官方测试结果
-bash scripts/score.sh test
+    # 4. 汇总结果
+    python -m src --config "$cfg" aggregate \
+        --pairs "$out/pairs" \
+        --sft-run "$base/sft" \
+        --dpo-run "$out/dpo" \
+        --grpo-run "$base/grpo" \
+        --sft-eval "$base/validation-sft" \
+        --dpo-eval "$out/validation-dpo" \
+        --grpo-eval "$base/validation-grpo" \
+        --out "$out/validation-report"
+
+    echo "========== Seed $seed completed =========="
+    cat "$out/validation-report/dpo_validation.csv"
+done

@@ -13,7 +13,7 @@ from trl import DPOConfig, DPOTrainer, GRPOConfig, GRPOTrainer, SFTConfig, SFTTr
 from trl.trainer.grpo_trainer import split_tensor_dict
 
 from . import parallel
-from .common import checkpoint_hash, dump_json, prompt_for, score, write_row
+from .common import checkpoint_hash, dump_json, file_hash, prompt_for, read_json, read_rows, score, write_row
 from .runtime import check_prompt_lengths, measure, model_at, precision, record_completion, tokenizer_at
 
 
@@ -57,6 +57,58 @@ class TokenCounter:
 
 class CountedSFT(TokenCounter, SFTTrainer):
     pass
+
+
+class DPOValidation(TrainerCallback):
+    """Evaluate the live adapter without advancing training RNG or its cost timer."""
+
+    def __init__(self, args, config, parent_sha):
+        self.out = args.out
+        self.config = config
+        self.parent_sha = parent_sha
+        self.tokenizer = tokenizer_at(args.sft)
+        path = args.data / "validation.jsonl"
+        manifest = read_json(args.data / "manifest.json")
+        if file_hash(path) != manifest["split_files"]["validation"]:
+            raise ValueError("Validation data has changed since preparation")
+        self.rows = read_rows(path)
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if state.max_steps < 3:
+            raise ValueError("--validate-thirds requires at least 3 optimizer steps")
+        self.steps = {round(state.max_steps * part / 3) for part in (1, 2)}
+
+    def on_step_end(self, args, state, control, model, **kwargs):
+        if state.global_step not in self.steps:
+            return
+        from .generate import predict
+        from .report import predictions, prediction_metrics
+
+        step = state.global_step
+        out = self.out / f"validation-step-{step}"
+        meta = {"method": "dpo", "split": "validation", "step": step, "max_steps": state.max_steps,
+                "parent_sha": self.parent_sha, "sft_sha": self.parent_sha, "phases": {}}
+        devices = [model.device.index] if model.device.type == "cuda" else []
+        with self.pause(), torch.random.fork_rng(devices=devices):
+            if state.is_world_process_zero:
+                print(f"DPO validation at step {step}/{state.max_steps}", flush=True)
+                out.mkdir()
+                model.save_pretrained(out / "adapter")
+                meta["adapter_sha"] = meta["checkpoint_sha"] = checkpoint_hash(out / "adapter")
+            parallel.barrier()
+            model.eval()
+            try:
+                with measure(meta["phases"], "evaluation"):
+                    predict(out, model, self.tokenizer, self.rows, self.config)
+            finally:
+                model.train()
+            if state.is_world_process_zero:
+                groups = predictions(out)
+                ids = sorted(row["id"] for row in self.rows)
+                scores, _, _ = prediction_metrics(groups, ids, self.config["num_generations"])
+                meta.update(scores)
+                dump_json(out / "metrics.json", meta)
+                print(scores, flush=True)
 
 
 class SampledDPO(TokenCounter, DPOTrainer):
@@ -311,6 +363,10 @@ def train(args, config, rows, probe, pairs=None):
         "global_batch_size": (settings["per_device_train_batch_size"] *
                               settings["gradient_accumulation_steps"] * parallel.world_size()),
     }
+    validation = None
+    if method == "dpo" and args.validate_thirds:
+        validation = DPOValidation(args, config, stats["parent_sha"])
+        callbacks.append(validation)
     if method == "sft":
         trainer = CountedSFT(
             model=model, processing_class=tokenizer, callbacks=callbacks,
@@ -320,8 +376,8 @@ def train(args, config, rows, probe, pairs=None):
         )
     elif method == "dpo":
         by_id = {row["id"]: row for row in rows}
-        if not pairs or len({pair["id"] for pair in pairs}) != len(pairs):
-            raise ValueError("Expected at least one unique pair; inspect offline sampling metrics")
+        if not pairs or len({(pair["id"], pair.get("round", 1)) for pair in pairs}) != len(pairs):
+            raise ValueError("Expected nonempty pairs with unique (question, round) keys")
         for pair in pairs:
             row = by_id[pair["id"]]
             if pair["checkpoint_sha"] != stats["parent_sha"] or pair["prompt"] != prompt_for(row["question"]):
@@ -380,8 +436,12 @@ def train(args, config, rows, probe, pairs=None):
             reference = probe_logits(trainer.model, tokenizer, probe["question"])
         stats["initial_adapter_reference_max_logit_delta"] = (active - reference).abs().max().item()
         torch.testing.assert_close(active, reference, atol=1e-5, rtol=1e-5)
-    with measure(stats["phases"], "optimization" if method != "grpo" else "online_generation_and_training"):
+    with measure(stats["phases"], "optimization" if method != "grpo" else "online_generation_and_training") as pause:
+        if validation:
+            validation.pause = pause
         trainer.train()
+    if validation:
+        stats["validation_steps"] = sorted(validation.steps)
     stats["optimizer_steps"] = trainer.state.global_step
     first_log = next((row for row in trainer.state.log_history if "loss" in row), {})
     if method == "dpo":

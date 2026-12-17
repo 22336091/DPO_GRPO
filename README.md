@@ -69,6 +69,33 @@ RUN=pilot sh scripts/score.sh validation
 
 若预跑未形成有效偏好对，查看 `pairs/candidates.jsonl` 和 `pairs/metrics.json`，在新目录使用更长的固定前缀重新采样。三条对齐命令的 `--limit` 必须一致。正式主实验省略 `--limit`。DPO 重用偏好对，GRPO 每轮重新生成。同一张对照表的各组评测建议使用相同显卡列表、推理批量和采样种子。
 
+### 六轮 DPO 等预算对照
+
+完成主实验的验证集评测后，运行以下命令。脚本复用 `outputs/main` 的 SFT 权重、SFT 与 GRPO 验证结果及 GRPO 成本，只新增 DPO 采样、训练、验证和汇总。需要更换目录时设置 `BASE_RUN` 和 `BUDGET_RUN`，例如 `BUDGET_RUN=budget_dpo_v2`。
+
+```sh
+sh scripts/budget_dpo.sh --gpus 0,1,2,3
+cat outputs/budget_dpo/validation-report/dpo_validation.csv
+cat outputs/budget_dpo/validation-report/results.csv
+cat outputs/budget_dpo/validation-report/comparison.json
+```
+
+- 固定训练和采样种子 42，各进程沿用种子加进程编号的方式初始化一次，六轮之间不重置随机数。每轮遍历同一批 2500 题，每题生成 4 个回答，共 60000 个回答。只在同题同轮内配对，每个混合组保留一对。跨轮相同的偏好对保留，`pairs/metrics.json` 记录各轮数量和按题目及回答文本去重后的数量。
+- 全部偏好对合并训练 1 个 epoch。按优化器总步数的 1/3 和 2/3 四舍五入，在对应步保存适配器并立即验证，结果位于 `dpo/validation-step-*/`。训练结束后再验证一次。三次都使用主实验验证集、评测种子 43、贪心解码和每题 4 次采样。脚本不会访问官方测试集。
+- `dpo_validation.csv` 列出三个时间点的验证指标及评测秒数。`results.csv` 的 DPO 成本取自 `pairs/metrics.json` 与 `dpo/metrics.json` 的阶段计时之和，排除中途验证、对应适配器保存及最终评测。Trainer 自带的 `train_runtime` 包含中途回调时间，不能直接用作预算。六轮是预算估计，实际差距见 `comparison.json` 的 `relative_gpu_hour_gap`。
+
+### 单轮采样、六个 epoch 的 DPO 对照
+
+从对应种子的 SFT 重新初始化 DPO，复用主实验的单轮偏好对。固定同一份数据训练 6 个 epoch，整个过程使用一条余弦退火曲线。与六轮采样、训练 1 个 epoch 的实验比较时，优化步数接近，采样成本和偏好数据覆盖率不同。
+
+```sh
+# 默认只跑 42。下面两条命令任选一条
+bash scripts/dpo_6epochs.sh --gpus 0,1,2,3
+bash scripts/dpo_6epochs.sh --gpus 0,1,2,3 42 43 44
+```
+
+42 对应 `outputs/main`，43、44 对应 `outputs/main_seed43`、`outputs/main_seed44`。若已跑完 42，可在命令末尾只写 `43 44`。脚本按种子顺序运行，仅评测验证集。结果保存在 `outputs/dpo_6epochs_seed<种子>/validation-report/`。查看 `dpo_validation.csv` 比较第 2、4、6 个 epoch 的表现。`results.csv` 中的 DPO 成本计入原单轮采样一次和本次六个 epoch 的训练，排除验证耗时。只统计新增训练成本时请查看对应的 `dpo/metrics.json`。
+
 ## 3. 多卡与显存
 
 `--gpus` 是逗号分隔的物理编号列表，可放在 GPU 子命令之前或之后。显式传参会设置 CUDA_VISIBLE_DEVICES，请只传获分配的卡。不传时使用当前可见列表的第一张卡，未设置列表时使用 0。多卡命令内部自动调用 torchrun，无需再套一层启动器。

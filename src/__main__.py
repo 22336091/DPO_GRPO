@@ -33,6 +33,10 @@ def parser():
             command.add_argument("--limit", type=int, help="Use a fixed prefix of the applicable training split")
         if name in {"dpo", "grpo", "sft"}:
             command.add_argument("--epochs", type=int, default=1)
+        if name == "pairs":
+            command.add_argument("--rounds", type=int, default=1, help="Independent groups per alignment question")
+        if name == "dpo":
+            command.add_argument("--validate-thirds", action="store_true", help="Validate at 1/3 and 2/3 of optimizer steps")
         if name == "evaluate":
             command.add_argument("--split", choices=["validation", "test"], default="validation")
             command.add_argument("--method", choices=["sft", "dpo", "grpo"], required=True)
@@ -92,6 +96,8 @@ def run(args, config):
             raise ValueError("Provide --adapter for DPO and GRPO")
         if args.split == "test" and not args.allow_test:
             raise ValueError("Official test requires --allow-test after the experiment is frozen")
+    if getattr(args, "rounds", 1) < 1:
+        raise ValueError("--rounds must be positive")
     if getattr(args, "epochs", 1) < 1:
         raise ValueError("--epochs must be a positive integer")
     if command == "audit-export" and args.per_method < 1:
@@ -186,6 +192,9 @@ def run_stage(args, config):
         if any(sampling_config[key] != config[key] for key in keys):
             raise ValueError("DPO and pair sampling use different rollout settings")
         pairs = read_rows(args.pairs / "pairs.jsonl")
+        rounds = sampling.get("sampling_rounds", 1)
+        if any(not 1 <= pair.get("round", 1) <= rounds for pair in pairs):
+            raise ValueError("Pair outside saved sampling rounds")
         if len(pairs) != sampling["pair_count"]:
             raise ValueError("The saved pair count does not match sampling metrics")
 
