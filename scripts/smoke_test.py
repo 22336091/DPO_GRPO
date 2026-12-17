@@ -33,7 +33,8 @@ def fixture(root):
     config["max_completion_length"] = 6
     dump_json(root / "config.json", config)
     manifest = {"counts": {}, "split_files": {}, "model_dir": str(base)}
-    for split, count in (("sft", 32), ("validation", 5), ("alignment", 24)):
+    # Four GPUs see eight questions each in the first rollout and one in the tail.
+    for split, count in (("sft", 32), ("validation", 5), ("alignment", 36)):
         rows = [dict(id=f"{split}-{i}", question="1 + 1", gold="2", completion="#### 2") for i in range(count)]
         path = root / f"{split}.jsonl"
         write_rows(path, rows)
@@ -78,7 +79,12 @@ def check(root, gpus):
     assert dpo["optimizer_steps"] > 0
     grpo = stage("grpo", "grpo", "--sft", model)
     assert grpo["group_count"] == len(rows)
-    assert [g["id"] for g in read_rows(root / "grpo/groups.jsonl")] == [r["id"] for r in rows]
+    groups = read_rows(root / "grpo/groups.jsonl")
+    assert [g["id"] for g in groups] == [r["id"] for r in rows]
+    assert all(len(g["completions"]) == 4 for g in groups)
+    if len(gpus.split(",")) == 4:
+        assert grpo["global_batch_size"] == 128 and grpo["optimizer_steps"] == 2
+        assert [g["step"] for g in groups] == [0] * 32 + [1] * 4
     report_args = []
     for method in ("sft", "dpo", "grpo"):
         adapter = [] if method == "sft" else ["--adapter", root / method / "adapter"]

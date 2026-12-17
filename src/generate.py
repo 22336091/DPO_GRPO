@@ -10,8 +10,11 @@ from .common import checkpoint_hash, dump_json, prompt_for, write_row
 from .runtime import check_prompt_lengths, generate, gold_for, measure, model_at, precision, tokenizer_at
 
 
-def batch_groups(out, model, tokenizer, rows, config, count, sample):
-    batch_size = config["generation_questions_per_batch"]
+def batch_groups(out, model, tokenizer, rows, config, count, sample, *, stage):
+    # Older run configurations shared one batch size for sampling and evaluation.
+    batch_size = config.get(f"{stage}_generation_questions_per_batch", config.get("generation_questions_per_batch"))
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError(f"{stage}_generation_questions_per_batch must be a positive integer")
     local = rows[parallel.rank()::parallel.world_size()]
     name = "sample" if sample else "greedy"
     with parallel.shard(out, name).open("w", encoding="utf-8") as stream:
@@ -44,7 +47,7 @@ def sample_pairs(args, config, rows):
     pairing_seconds = 0.0
     model = model_at(args.sft, tokenizer, dtype).cuda().eval()
     with measure(stats["phases"], "offline_sampling_scoring_pairing"):
-        groups = batch_groups(args.out, model, tokenizer, rows, config, count, True)
+        groups = batch_groups(args.out, model, tokenizer, rows, config, count, True, stage="dpo")
         if parallel.rank() != 0:
             return
         with (args.out / "candidates.jsonl").open("w", encoding="utf-8") as candidates, \
@@ -108,7 +111,7 @@ def evaluate(args, config, rows):
     with measure(stats["phases"], "evaluation"):
         for mode, count in (("greedy", 1), ("sample", config["num_generations"])):
             set_seed(config["eval_seed"] + parallel.rank())
-            groups = batch_groups(args.out, model, tokenizer, rows, config, count, mode == "sample")
+            groups = batch_groups(args.out, model, tokenizer, rows, config, count, mode == "sample", stage="eval")
             if parallel.rank() != 0:
                 continue
             with (args.out / "predictions.jsonl").open("a", encoding="utf-8") as stream:

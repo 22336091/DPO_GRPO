@@ -1,5 +1,7 @@
-# 准备数据
-bash scripts/prepare.sh
+# 首次运行时准备数据
+if [ ! -f data/gsm8k/manifest.json ]; then
+    bash scripts/prepare.sh
+fi
 
 # 四卡训练
 bash scripts/train.sh --gpus 0,1,2,3

@@ -1,5 +1,5 @@
 import math
-from collections import Counter
+from collections import Counter, deque
 from functools import cache
 from inspect import getsource
 from time import perf_counter
@@ -7,8 +7,10 @@ from time import perf_counter
 import torch
 from datasets import Dataset
 from peft import LoraConfig, get_peft_model
+from torch.utils.data import DataLoader
 from transformers import TrainerCallback, set_seed
 from trl import DPOConfig, DPOTrainer, GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
+from trl.trainer.grpo_trainer import split_tensor_dict
 
 from . import parallel
 from .common import checkpoint_hash, dump_json, prompt_for, score, write_row
@@ -102,7 +104,57 @@ class LoggedGRPO(TokenCounter, GRPOTrainer):
     def __init__(self, *args, output_dir, **kwargs):
         self.run_path = output_dir
         self.rollout_seconds = 0.0
+        self.pending_batches = deque()
+        self.accumulation_scale = 1.0
         super().__init__(*args, **kwargs)
+
+    def get_train_dataloader(self):
+        # TRL 0.19.1 drops incomplete generation batches. Shard by question here
+        # (the same order as parallel.interleave), without a second Accelerate shard.
+        workers = self.accelerator.num_processes
+        local = range(self.accelerator.process_index, len(self.train_dataset), workers)
+        questions = self.args.generation_batch_size // (workers * self.num_generations)
+        micro = self.args.per_device_train_batch_size
+        per_update = micro * self.args.gradient_accumulation_steps // self.num_generations
+        batches = []
+        start = 0
+        while start < len(local):
+            # Never carry generated answers across an optimizer update.
+            stop = start + min(questions, per_update - start % per_update)
+            indices = [i for i in local[start:stop] for _ in range(self.num_generations)]
+            # One loader step per training microbatch, including the short final rollout.
+            batches.extend([indices] * (len(indices) // micro))
+            start = stop
+        return DataLoader(self.train_dataset, batch_sampler=batches, collate_fn=self.data_collator)
+
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        batches, items = super().get_batch_samples(epoch_iterator, num_batches, device)
+        # Transformers 4.53.3 divides every loss by the configured accumulation
+        # count, even for the last update. All local microbatches have equal size.
+        if batches:
+            self.accumulation_scale = self.args.gradient_accumulation_steps / len(batches)
+        return batches, items
+
+    def _compute_loss(self, model, inputs):
+        loss = super()._compute_loss(model, inputs)
+        return loss * self.accumulation_scale if model.training else loss
+
+    def _prepare_inputs(self, generation_batch):
+        if not self.model.training:
+            return super()._prepare_inputs(generation_batch)
+        if not self.pending_batches:
+            rollout = self._generate_and_score_completions(generation_batch)
+            # Keep each question's answers adjacent, consuming every answer once.
+            chunks = len(generation_batch) // self.args.per_device_train_batch_size
+            self.pending_batches.extend(split_tensor_dict(rollout, chunks))
+        return self.pending_batches.popleft()
+
+    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, batch_size=None):
+        # TRL otherwise computes reference logits for all local completions at once.
+        return super()._get_per_token_logps(
+            model, input_ids, attention_mask, logits_to_keep,
+            batch_size=batch_size or self.args.per_device_train_batch_size,
+        )
 
     def _generate_and_score_completions(self, inputs):
         started = perf_counter()
@@ -176,10 +228,12 @@ def batch_settings(config, method, questions):
         raise ValueError("Use a positive microbatch dividing the GRPO group size (at least 2)")
     if method == "grpo" and questions % workers:
         raise ValueError(f"GRPO needs a multiple of {workers} questions. Use matching --limit for pairs, dpo and grpo.")
-    # Each GRPO rollout assigns exactly one whole question to each rank.
-    # Accumulate a whole number of rollouts before updating the policy.
+    # Accumulate complete question groups, independent of the rollout size.
     unit = workers * (group if method == "grpo" else micro)
-    target = config.get("target_global_batch_size", micro * settings.get("gradient_accumulation_steps", 1))
+    default = config.get("target_global_batch_size", micro * settings.get("gradient_accumulation_steps", 1))
+    target = settings.pop("target_global_batch_size", default)
+    if type(target) is not int or target < 1:
+        raise ValueError(f"{method}.target_global_batch_size must be a positive integer")
     batches = max(1, round(target / unit))
     settings["gradient_accumulation_steps"] = batches * unit // (workers * micro)
     return settings
@@ -191,7 +245,7 @@ def shared_args(args, config, dtype):
         "num_train_epochs": args.epochs,
         "seed": config["seed"], "data_seed": config["seed"],
         "optim": "adamw_torch", "adam_beta1": 0.9, "adam_beta2": 0.999, "adam_epsilon": 1e-8,
-        "weight_decay": 0.0, "lr_scheduler_type": "constant_with_warmup", "warmup_ratio": 0.05,
+        "weight_decay": 0.0, "lr_scheduler_type": "cosine", "warmup_ratio": 0.0,
         "max_grad_norm": 1.0, "gradient_checkpointing": True,
         "gradient_checkpointing_kwargs": {"use_reentrant": False},
         "bf16": dtype == torch.bfloat16, "fp16": dtype == torch.float16,
@@ -293,7 +347,10 @@ def train(args, config, rows, probe, pairs=None):
     else:
         check_prompt_lengths(rows, tokenizer, config["max_prompt_length"])
         size = config["num_generations"]
-        generation_batch = size * parallel.world_size()
+        questions_per_batch = config.get("grpo_generation_questions_per_batch", 1)
+        if type(questions_per_batch) is not int or questions_per_batch < 1:
+            raise ValueError("grpo_generation_questions_per_batch must be a positive integer")
+        generation_batch = questions_per_batch * size * parallel.world_size()
         trainer = LoggedGRPO(
             model=model, processing_class=tokenizer, callbacks=callbacks, output_dir=args.out,
             reward_funcs=online_reward,
