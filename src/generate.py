@@ -2,24 +2,36 @@ import random
 from collections import Counter
 from time import perf_counter
 
-import torch
 from peft import PeftModel
 from transformers import set_seed
 
+from . import parallel
 from .common import checkpoint_hash, dump_json, prompt_for, write_row
 from .runtime import check_prompt_lengths, generate, gold_for, measure, model_at, precision, tokenizer_at
 
 
-def batch_groups(model, tokenizer, rows, config, count, sample):
+def batch_groups(out, model, tokenizer, rows, config, count, sample):
     batch_size = config["generation_questions_per_batch"]
-    for start in range(0, len(rows), batch_size):
-        batch = rows[start:start + batch_size]
-        yield from zip(batch, generate(model, tokenizer, batch, config, count, sample))
+    local = rows[parallel.rank()::parallel.world_size()]
+    name = "sample" if sample else "greedy"
+    with parallel.shard(out, name).open("w", encoding="utf-8") as stream:
+        for start in range(0, len(local), batch_size):
+            batch = local[start:start + batch_size]
+            groups = generate(model, tokenizer, batch, config, count, sample)
+            for row, answers in zip(batch, groups, strict=True):
+                if len(answers) != count:
+                    raise ValueError(f"Unexpected generation count for {row['id']}")
+                write_row(stream, {"id": row["id"], "answers": answers})
+    parallel.barrier()
+    if parallel.rank() != 0:
+        return iter(())
+    groups = parallel.interleave(out, name, (row["id"] for row in rows))
+    return ((row, group["answers"]) for row, group in zip(rows, groups, strict=True))
 
 
 def sample_pairs(args, config, rows):
     dtype = precision()
-    set_seed(config["seed"])
+    set_seed(config["seed"] + parallel.rank())
     rng = random.Random(config["seed"])
     tokenizer = tokenizer_at(args.sft)
     check_prompt_lengths(rows, tokenizer, config["max_prompt_length"])
@@ -32,9 +44,12 @@ def sample_pairs(args, config, rows):
     pairing_seconds = 0.0
     model = model_at(args.sft, tokenizer, dtype).cuda().eval()
     with measure(stats["phases"], "offline_sampling_scoring_pairing"):
+        groups = batch_groups(args.out, model, tokenizer, rows, config, count, True)
+        if parallel.rank() != 0:
+            return
         with (args.out / "candidates.jsonl").open("w", encoding="utf-8") as candidates, \
              (args.out / "pairs.jsonl").open("w", encoding="utf-8") as destination:
-            for row, answers in batch_groups(model, tokenizer, rows, config, count, True):
+            for row, answers in groups:
                 for index, answer in enumerate(answers):
                     answer["candidate_id"] = f"{row['id']}:{index}"
                     generated_tokens += answer["generated_tokens"]
@@ -89,14 +104,19 @@ def evaluate(args, config, rows):
     model.eval()
     stats = {"split": args.split, "method": args.method, "sft_sha": sft_sha,
              "adapter_sha": adapter_sha, "phases": {}}
+
     with measure(stats["phases"], "evaluation"):
-        with (args.out / "predictions.jsonl").open("w", encoding="utf-8") as stream:
-            for mode, count in (("greedy", 1), ("sample", config["num_generations"])):
-                set_seed(config["eval_seed"])
-                for row, completions in batch_groups(model, tokenizer, rows, config, count, mode == "sample"):
+        for mode, count in (("greedy", 1), ("sample", config["num_generations"])):
+            set_seed(config["eval_seed"] + parallel.rank())
+            groups = batch_groups(args.out, model, tokenizer, rows, config, count, mode == "sample")
+            if parallel.rank() != 0:
+                continue
+            with (args.out / "predictions.jsonl").open("a", encoding="utf-8") as stream:
+                for row, completions in groups:
                     for index, completion in enumerate(completions):
                         write_row(stream, {
                             "id": row["id"], "question": row["question"], "gold": gold_for(row),
                             "mode": mode, "sample_index": index, **completion,
                         })
-    dump_json(args.out / "metrics.json", stats)
+    if parallel.rank() == 0:
+        dump_json(args.out / "metrics.json", stats)

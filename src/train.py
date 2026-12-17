@@ -10,6 +10,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import TrainerCallback, set_seed
 from trl import DPOConfig, DPOTrainer, GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
 
+from . import parallel
 from .common import checkpoint_hash, dump_json, prompt_for, score, write_row
 from .runtime import check_prompt_lengths, measure, model_at, precision, record_completion, tokenizer_at
 
@@ -19,6 +20,8 @@ class TrainingLog(TrainerCallback):
         self.path = path
 
     def on_log(self, args, state, control, logs=None, **kwargs):
+        if not state.is_world_process_zero:
+            return
         with self.path.open("a", encoding="utf-8") as stream:
             write_row(stream, {"step": state.global_step, **(logs or {})})
 
@@ -98,10 +101,6 @@ def batched_grpo_rollout():
 class LoggedGRPO(TokenCounter, GRPOTrainer):
     def __init__(self, *args, output_dir, **kwargs):
         self.run_path = output_dir
-        self.seen_ids = []
-        self.histogram = Counter()
-        self.generated_tokens = 0
-        self.truncated = 0
         self.rollout_seconds = 0.0
         super().__init__(*args, **kwargs)
 
@@ -123,7 +122,7 @@ class LoggedGRPO(TokenCounter, GRPOTrainer):
         tokens = output["completion_ids"].tolist()
         advantages = output["advantages"].tolist()
         size = self.num_generations
-        with (self.run_path / "groups.jsonl").open("a", encoding="utf-8") as stream:
+        with parallel.shard(self.run_path, "groups").open("a", encoding="utf-8") as stream:
             for start in range(0, len(inputs), size):
                 group = inputs[start:start + size]
                 ids = {row["sample_id"] for row in group}
@@ -146,16 +145,44 @@ class LoggedGRPO(TokenCounter, GRPOTrainer):
                     expected = [(row["reward"] - mean) / (std + 1e-4) for row in completions]
                 if any(abs(a - b) > 1e-5 for a, b in zip(actual, expected, strict=True)):
                     raise ValueError("GRPO advantages disagree with the shared verifier")
-                self.seen_ids.append(question_id)
-                self.histogram[count] += 1
-                self.generated_tokens += sum(row["generated_tokens"] for row in completions)
-                self.truncated += sum(row["truncated"] for row in completions)
                 write_row(stream, {
                     "step": self.state.global_step, "id": question_id, "gold": gold,
                     "correct_count": count, "advantages": actual, "completions": completions,
                 })
         self.rollout_seconds += perf_counter() - started
         return output
+
+
+def group_stats(out, expected_ids):
+    histogram = Counter()
+    generated = truncated = 0
+    with (out / "groups.jsonl").open("w", encoding="utf-8") as stream:
+        for group in parallel.interleave(out, "groups", expected_ids):
+            write_row(stream, group)
+            histogram[group["correct_count"]] += 1
+            for answer in group["completions"]:
+                generated += answer["generated_tokens"]
+                truncated += answer["truncated"]
+    return dict(group_count=len(expected_ids), group_reward_histogram=histogram,
+                generated_tokens=generated, truncated=truncated)
+
+
+def batch_settings(config, method, questions):
+    settings = config[method].copy()
+    micro = settings["per_device_train_batch_size"]
+    workers = parallel.world_size()
+    group = config["num_generations"] if method == "grpo" else 1
+    if micro < 1 or (method == "grpo" and (group < 2 or group % micro)):
+        raise ValueError("Use a positive microbatch dividing the GRPO group size (at least 2)")
+    if method == "grpo" and questions % workers:
+        raise ValueError(f"GRPO needs a multiple of {workers} questions. Use matching --limit for pairs, dpo and grpo.")
+    # Each GRPO rollout assigns exactly one whole question to each rank.
+    # Accumulate a whole number of rollouts before updating the policy.
+    unit = workers * (group if method == "grpo" else micro)
+    target = config.get("target_global_batch_size", micro * settings.get("gradient_accumulation_steps", 1))
+    batches = max(1, round(target / unit))
+    settings["gradient_accumulation_steps"] = batches * unit // (workers * micro)
+    return settings
 
 
 def shared_args(args, config, dtype):
@@ -169,7 +196,7 @@ def shared_args(args, config, dtype):
         "gradient_checkpointing_kwargs": {"use_reentrant": False},
         "bf16": dtype == torch.bfloat16, "fp16": dtype == torch.float16,
         "save_strategy": "epoch", "logging_steps": 1, "logging_nan_inf_filter": False,
-        "report_to": "none",
+        "report_to": "none", "ddp_find_unused_parameters": False,
     }
 
 
@@ -210,6 +237,7 @@ def probe_logits(model, tokenizer, question):
 
 
 def train(args, config, rows, probe, pairs=None):
+    settings = batch_settings(config, args.command, len(rows))
     dtype = precision()
     set_seed(config["seed"])
     method = args.command
@@ -219,14 +247,15 @@ def train(args, config, rows, probe, pairs=None):
     model.config.use_cache = False
     model = get_peft_model(model, LoraConfig(task_type="CAUSAL_LM", **config["lora"]))
     options = shared_args(args, config, dtype)
-    callbacks = [TrainingLog(args.out / "train.jsonl")]
-    settings = config[method]
+    callbacks = [TrainingLog(args.logs / "train.jsonl")]
     stats = {
         "method": method, "seed": config["seed"], "question_count": len(rows),
         "phases": {}, "question_ids": [row["id"] for row in rows],
         "parent_sha": None if method == "sft" else checkpoint_hash(parent),
         "trainable_parameters": model.get_nb_trainable_parameters()[0],
-        "precision": str(dtype),
+        "precision": str(dtype), "world_size": parallel.world_size(),
+        "global_batch_size": (settings["per_device_train_batch_size"] *
+                              settings["gradient_accumulation_steps"] * parallel.world_size()),
     }
     if method == "sft":
         trainer = CountedSFT(
@@ -263,10 +292,8 @@ def train(args, config, rows, probe, pairs=None):
         stats["pair_count"] = len(pairs)
     else:
         check_prompt_lengths(rows, tokenizer, config["max_prompt_length"])
-        generation_batch = settings["per_device_train_batch_size"] * settings["gradient_accumulation_steps"]
         size = config["num_generations"]
-        if size < 2 or generation_batch % size or len(rows) % (generation_batch // size):
-            raise ValueError("GRPO needs full generation batches. Adjust the prefix, group size or batch.")
+        generation_batch = size * parallel.world_size()
         trainer = LoggedGRPO(
             model=model, processing_class=tokenizer, callbacks=callbacks, output_dir=args.out,
             reward_funcs=online_reward,
@@ -285,7 +312,8 @@ def train(args, config, rows, probe, pairs=None):
         trainer.generation_config.eos_token_id = tokenizer.eos_token_id
         trainer.generation_config.pad_token_id = tokenizer.pad_token_id
 
-    dump_json(args.out / "trainer_args.json", trainer.args.to_dict())
+    if parallel.rank() == 0:
+        dump_json(args.out / "trainer_args.json", trainer.args.to_dict())
     if method != "sft":
         if trainer.ref_model is not None:
             raise ValueError("Expected TRL to use the adapter-disabled SFT as its reference")
@@ -303,16 +331,16 @@ def train(args, config, rows, probe, pairs=None):
         stats["first_logged_loss"] = first_log.get("loss")
     elif method == "grpo":
         stats["first_logged_kl"] = first_log.get("kl")
-    stats["policy_training_tokens"] = trainer.training_tokens
+    stats["policy_training_tokens"] = int(parallel.reduce_values([trainer.training_tokens], "SUM")[0])
     if method == "grpo":
-        if trainer.seen_ids != stats["question_ids"] * args.epochs:
-            raise ValueError("Online sample IDs do not match the ordered shared question list")
-        stats.update(
-            group_count=len(trainer.seen_ids), group_reward_histogram=trainer.histogram,
-            generated_answers=len(trainer.seen_ids) * config["num_generations"],
-            generated_tokens=trainer.generated_tokens, truncated=trainer.truncated,
-            rollout_scoring_reference_wall_seconds=trainer.rollout_seconds,
-        )
+        stats["rollout_scoring_reference_wall_seconds"] = parallel.reduce_values(
+            [trainer.rollout_seconds], "MAX"
+        )[0]
+    if parallel.rank() != 0:
+        return
+    if method == "grpo":
+        stats.update(group_stats(args.out, stats["question_ids"] * args.epochs))
+        stats["generated_answers"] = stats["group_count"] * config["num_generations"]
 
     target = args.out / ("model" if method == "sft" else "adapter")
     if method == "sft":

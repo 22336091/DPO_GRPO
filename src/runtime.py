@@ -4,12 +4,13 @@ from time import perf_counter
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
+from . import parallel
 from .common import parse_answer, prompt_for, score
 
 
 def precision():
-    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
-        raise RuntimeError("Select one CUDA GPU using CUDA_VISIBLE_DEVICES")
+    if not torch.cuda.is_available() or torch.cuda.device_count() != parallel.world_size():
+        raise RuntimeError("Select one GPU per worker with --gpus")
     return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
@@ -83,14 +84,17 @@ def generate(model, tokenizer, rows, config, count, sample):
 def measure(summary, phase):
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
+    parallel.barrier()
     start = perf_counter()
-    try:
-        yield
-    finally:
-        torch.cuda.synchronize()
-        wall = perf_counter() - start
-        summary[phase] = {
-            "wall_seconds": wall, "gpu_hours": wall / 3600,
-            "peak_allocated_gib": torch.cuda.max_memory_allocated() / 2**30,
-            "peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
-        }
+    yield
+    torch.cuda.synchronize()
+    wall, allocated, reserved = parallel.reduce_values([
+        perf_counter() - start,
+        torch.cuda.max_memory_allocated() / 2**30,
+        torch.cuda.max_memory_reserved() / 2**30,
+    ], "MAX")
+    summary[phase] = {
+        "wall_seconds": wall, "gpu_hours": wall * parallel.world_size() / 3600,
+        "gpu_count": parallel.world_size(),
+        "peak_allocated_gib": allocated, "peak_reserved_gib": reserved,
+    }

@@ -32,6 +32,7 @@ def get_cost(run):
         sum(p["gpu_hours"] for p in phases.values()),
         max(p["peak_allocated_gib"] for p in phases.values()),
         max(p["peak_reserved_gib"] for p in phases.values()),
+        sum(p["wall_seconds"] for p in phases.values()),
     )
 
 
@@ -83,6 +84,7 @@ def aggregate(args, config):
             "optimizer_steps": method_metrics["optimizer_steps"],
             "policy_training_tokens": method_metrics["policy_training_tokens"],
             "train_gpu_hours": sum(cost[0] for cost in costs),
+            "train_wall_seconds": sum(cost[3] for cost in costs),
             "peak_allocated_gib": max(cost[1] for cost in costs),
             "peak_reserved_gib": max(cost[2] for cost in costs),
         })
@@ -106,12 +108,16 @@ def aggregate(args, config):
     dump_json(args.out / "paired_bootstrap.json", intervals)
 
     histogram = grpo_metrics["group_reward_histogram"]
-    smaller_cost, larger_cost = sorted(row["train_gpu_hours"] for row in results if row["method"] != "sft")
+    def relative_gap(key):
+        smaller, larger = sorted(row[key] for row in results if row["method"] != "sft")
+        return (larger - smaller) / smaller if smaller else None
+
     dump_json(args.out / "comparison.json", {
         "dpo_pair_count": pair_metrics["pair_count"], "dpo_mixed_group_rate": pair_metrics["mixed_group_rate"],
         "grpo_group_count": grpo_metrics["group_count"], "grpo_reward_histogram": histogram,
         "grpo_zero_variance_rate": (histogram.get("0", 0) + histogram.get(str(count), 0)) / grpo_metrics["group_count"],
-        "relative_wall_time_gap": (larger_cost - smaller_cost) / smaller_cost,
+        "relative_wall_time_gap": relative_gap("train_wall_seconds"),
+        "relative_gpu_hour_gap": relative_gap("train_gpu_hours"),
     })
     if next(iter(splits)) == "validation":
         import matplotlib

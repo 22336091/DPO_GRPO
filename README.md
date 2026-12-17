@@ -1,114 +1,126 @@
-# GSM8K 上的 SFT、DPO 与 GRPO
+# 题目五 · GSM8K 上的 DPO 与 GRPO 比较
 
-使用 Qwen2.5-0.5B Base、TRL 0.19.1 和单张 RTX 3090。主配置采用训练种子 42、500 道验证题、2,500 道共同对齐题、4,000 道 SFT 题。SFT 训练一次并合并 LoRA，从同一个 SFT 检查点开启 DPO 和 GRPO。两个分支都用 `5e-6`、每题采样 4 条以及 256 个新 token 的上限。[执行计划](./执行计划.md)
+从 Qwen2.5-0.5B Base 训练一次 SFT 并合并 LoRA。DPO 和 GRPO 共享该模型、对齐题池和[答案验证器](src/common.py)。比较三种方法的通过率、格式有效率、pass@1、pass@4 和 GPU 成本。[执行计划](执行计划.md) 记录研究设计，运行参数以 [configs/main.json](configs/main.json) 为准。
 
-## 1. 环境和数据
+## 1. 环境
 
-在能访问 GPU 的节点进入项目根目录。示例选择 cuda 12.6 的 PyTorch wheel，按节点驱动选择可用的官方 wheel。将 `CUDA_VISIBLE_DEVICES` 设为已分配的 GPU。命令块中的输出目录对应一次运行，重跑时使用新的目录名以保留记录。
+本机为 Ubuntu 20.04、Python 3.12、4 张 RTX 3080 10 GB、驱动 535.183.01、PyTorch 2.7.1+cu118、TRL 0.19.1。支持单卡及单机多卡。使用现有环境时，从仓库根目录开始执行。
 
 ```sh
-cd /home/new_disk/huangjinhong/course/NLP
-. /home/new_disk/huangjinhong/miniconda3/etc/profile.d/conda.sh
+cd ~/course/NLP
+. "$HOME/miniconda3/etc/profile.d/conda.sh"
 conda activate DPO_GRPO
 nvidia-smi
-export CUDA_VISIBLE_DEVICES=0
-export HF_HOME="$PWD/.cache/huggingface"
-python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
+python -m pip check
+python -m src check-verifier
+```
+
+仅在新机器上创建环境时安装依赖。须使用支持目标 GPU 的 PyTorch 构建。以下命令对应本机已测试的版本。
+
+```sh
+conda create -n DPO_GRPO python=3.12 -y
+conda activate DPO_GRPO
+python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu118
 python -m pip install -r requirements.txt
 python -m pip check
-python -c 'import torch, trl; from trl import SFTTrainer, DPOTrainer, GRPOTrainer; print(torch.__version__, trl.__version__, torch.version.cuda, torch.cuda.get_device_name(0), torch.cuda.is_bf16_supported())'
-mkdir -p outputs
-python -m pip freeze > outputs/pip-freeze.txt
-conda env export > outputs/conda-env.yml
-nvidia-smi > outputs/gpu.txt
-
-python -m src check-verifier
-python -m src prepare
 ```
 
-`prepare` 解析并固定模型、数据的 Hub revision，保存文件哈希、拆分清单、去重和长度统计到 `data/gsm8k/`。复现已有拆分时，可以传 `--model-revision`、`--dataset-revision` 和新 `--data` 路径。先看 `manifest.json` 中的金标解析覆盖率、各集实际大小和 token 长度，再抽查 `sft_review.jsonl` 的 50 道题。若训练题超过计划长度，调整配置文件后再训练。测试生成保留完整题干。依赖锁定基于 [TRL 0.19.1](https://huggingface.co/docs/trl/v0.19.1/index) 的接口。[PyTorch wheel 版本表](https://pytorch.org/get-started/previous-versions/)
+可用 `python -m scripts.smoke_test --gpus 0,1,2,3` 离线检查训练、生成、合并和评测。该脚本创建临时微型模型和合成数据，使用手工偏好对，结束时自动清理。测试输出不用于课程实验。
 
-## 2. 训练和验证
-
-以下命令按顺序执行。SFT 完整训练一个 epoch，作为两条分支的共同起点。随后先用对齐题池的固定前 64 题测生成和训练成本。若预跑没有形成偏好对，检查 `outputs/pilot/pairs/` 中的候选和统计。偏好对过少时，DPO 预跑可能只有一个更新步，需据实际数量估计训练时间。
+## 2. 准备数据和运行主实验
 
 ```sh
-# 用 4,000 道题及参考解答对基座模型做一轮监督微调，保存合并后的 SFT 模型。
-CUDA_VISIBLE_DEVICES=0 python -m src sft --out outputs/main/sft
-# 在 500 道验证题上评估 SFT 基线，每题做一次贪心生成和四次随机采样。
-CUDA_VISIBLE_DEVICES=0 python -m src evaluate --method sft --sft outputs/main/sft/model --out outputs/main/val-sft
-
-# 为全部 2,500 道对齐题生成候选回答，保存正式 DPO 训练所需的偏好对。
-CUDA_VISIBLE_DEVICES=0 python -m src pairs --sft outputs/main/sft/model --out outputs/main/pairs
-# 从 SFT 模型出发，用正式偏好对训练 DPO，保存 DPO 的 LoRA adapter。
-CUDA_VISIBLE_DEVICES=0 python -m src dpo --sft outputs/main/sft/model --pairs outputs/main/pairs --out outputs/main/dpo
-# 从 SFT 模型出发，在全部 2,500 道对齐题上在线生成、打分并训练 GRPO，保存 LoRA adapter。
-CUDA_VISIBLE_DEVICES=0 python -m src grpo --sft outputs/main/sft/model --out outputs/main/grpo
-
-# 将正式 DPO adapter 加载到 SFT 模型上，在同一份验证集上评估。
-CUDA_VISIBLE_DEVICES=0 python -m src evaluate --method dpo --sft outputs/main/sft/model --adapter outputs/main/dpo/adapter --out outputs/main/val-dpo
-# 将正式 GRPO adapter 加载到 SFT 模型上，在同一份验证集上评估。
-CUDA_VISIBLE_DEVICES=0 python -m src evaluate --method grpo --sft outputs/main/sft/model --adapter outputs/main/grpo/adapter --out outputs/main/val-grpo
-
-# 汇总配对、训练和三组验证结果，生成正确率、GPU 小时和置信区间报告。
-CUDA_VISIBLE_DEVICES=0 python -m src aggregate --pairs outputs/main/pairs \
-  --sft-run outputs/main/sft --dpo-run outputs/main/dpo --grpo-run outputs/main/grpo \
-  --sft-eval outputs/main/val-sft --dpo-eval outputs/main/val-dpo --grpo-eval outputs/main/val-grpo \
-  --out outputs/main/validation-report
+# 首次运行需要访问 Hugging Face
+sh scripts/prepare.sh
+cat data/gsm8k/manifest.json
+head -n 3 data/gsm8k/sft_review.jsonl
 ```
 
-`metrics.json` 记录 GPU 小时、显存峰值、训练 token 和优化步。DPO 的总成本为离线采样与配对加 DPO 优化，GRPO 的总成本覆盖在线生成、奖励、参考模型打分和优化。数据预处理、权重保存、共享 SFT 及评测各自单列或计为独立阶段。训练 token 指策略进入损失计算的非填充 token，参考模型前向开销计入墙钟时间；生成 token 按实际采样统计。另看 `train.jsonl`、`groups.jsonl`、`candidates.jsonl` 和 `pair_review.jsonl` 核对损失、KL、混合组率、优势值、截断和偏好标签。完整验证跑贪心一次和采样四次。
+检查划分数量、金标解析率、最长题干和解答，抽查 50 道 SFT 题。下载位置、许可、去重、版本锁定和手写样例见 [data/README.md](data/README.md)。原始数据和权重过大，默认不随代码分发。首次准备会解析 Hub 的 main 分支，严格复现时使用原 manifest 中的提交哈希和新的数据目录。
 
-### 等预算对照
-
-查看验证汇总的 `comparison.json` 里的 `relative_wall_time_gap`，计算方式为较慢成本减去较快成本，再除以较快成本。差距在 10% 内时复用结果。否则用预跑的 `wall_seconds` 估计共同上限 T 和两种方法都能完成的固定前缀。下面以固定前 1,024 题、DPO 和 GRPO 各训练一轮作为测量起点，按实测耗时核对预算。GRPO 每多一轮都会重新采样，DPO 每多一轮会复用离线偏好对。实际成本超出目标时，保留各档测量值，在报告中给出最近两档和差距。
+默认运行名为 `main`。需更换实验时设置新的 `RUN` 并在各步骤保持一致。项目拒绝覆盖同名输出和日志。以下命令依次训练 SFT、生成偏好对、训练 DPO 和 GRPO，再评测和汇总。先确认所选 GPU 可用。
 
 ```sh
-# 用 SFT 模型为前 1,024 道对齐题采样回答，生成 DPO 需要的离线偏好对。
-CUDA_VISIBLE_DEVICES=0 python -m src pairs --sft outputs/main/sft/model --limit 1024 --out outputs/budget/pairs
-# 从 SFT 模型出发，用这批偏好对训练一轮 DPO，保存 DPO adapter。
-CUDA_VISIBLE_DEVICES=0 python -m src dpo --sft outputs/main/sft/model --limit 1024 --epochs 1 --pairs outputs/budget/pairs --out outputs/budget/dpo
-# 从同一个 SFT 模型出发，在相同的 1,024 道题上在线生成、打分并训练一轮 GRPO。
-CUDA_VISIBLE_DEVICES=0 python -m src grpo --sft outputs/main/sft/model --limit 1024 --epochs 1 --out outputs/budget/grpo
-
-# 加载预算对照的 DPO adapter，在 500 道验证题上评估。
-CUDA_VISIBLE_DEVICES=0 python -m src evaluate --method dpo --sft outputs/main/sft/model --adapter outputs/budget/dpo/adapter --out outputs/budget/val-dpo
-# 加载预算对照的 GRPO adapter，在同一份验证集上评估。
-CUDA_VISIBLE_DEVICES=0 python -m src evaluate --method grpo --sft outputs/main/sft/model --adapter outputs/budget/grpo/adapter --out outputs/budget/val-grpo
-# 复用主实验的 SFT 验证结果，汇总两条预算对照分支的验证表现和 GPU 成本。
-CUDA_VISIBLE_DEVICES=0 python -m src aggregate --pairs outputs/budget/pairs \
-  --sft-run outputs/main/sft --dpo-run outputs/budget/dpo --grpo-run outputs/budget/grpo \
-  --sft-eval outputs/main/val-sft --dpo-eval outputs/budget/val-dpo --grpo-eval outputs/budget/val-grpo \
-  --out outputs/budget/validation-report
+export RUN=main
+export GPUS=0,1,2,3
+mkdir -p "logs/$RUN"
+python -m pip freeze > "logs/$RUN/pip-freeze.txt"
+nvidia-smi > "logs/$RUN/gpu.txt"
+sh scripts/train.sh --gpus "$GPUS"
+sh scripts/evaluate.sh --gpus "$GPUS"
+sh scripts/score.sh validation
 ```
 
-## 3. 冻结后跑官方测试并导出盲审
-
-在数据划分、验证器、超参数、解码设置与所有待比较检查点冻结后再执行。预算对照若有独立检查点，同批评测，复用 SFT 的逐题输出。
+验证结果表在 `outputs/main/validation-report/results.csv`。用 `sh scripts/score.sh validation outputs/main/validation-recheck` 可以只重算评分，不重新推理。若已有数据和模型，只执行所需的阶段。以下为独立命令示例，与上面的整套训练二选一。
 
 ```sh
-# 冻结实验后，在 1,319 道 GSM8K 官方测试题上评估 SFT 基线。
-CUDA_VISIBLE_DEVICES=0 python -m src evaluate --split test --allow-test --method sft --sft outputs/main/sft/model --out outputs/main/test-sft
-# 在 SFT 模型上加载正式训练的 DPO adapter，评估同一份官方测试集。
-CUDA_VISIBLE_DEVICES=0 python -m src evaluate --split test --allow-test --method dpo --sft outputs/main/sft/model --adapter outputs/main/dpo/adapter --out outputs/main/test-dpo
-# 在 SFT 模型上加载正式训练的 GRPO adapter，评估同一份官方测试集。
-CUDA_VISIBLE_DEVICES=0 python -m src evaluate --split test --allow-test --method grpo --sft outputs/main/sft/model --adapter outputs/main/grpo/adapter --out outputs/main/test-grpo
-
-# 重新评分并汇总三组测试结果，生成正确率、GPU 成本和置信区间报告。
-CUDA_VISIBLE_DEVICES=0 python -m src aggregate --pairs outputs/main/pairs --sft-run outputs/main/sft --dpo-run outputs/main/dpo --grpo-run outputs/main/grpo --sft-eval outputs/main/test-sft --dpo-eval outputs/main/test-dpo --grpo-eval outputs/main/test-grpo --out outputs/main/test-report
-
-# 从每种方法的贪心回答中抽取 60 条，生成盲审表和模型映射。
-CUDA_VISIBLE_DEVICES=0 python -m src audit-export --sft-eval outputs/main/test-sft --dpo-eval outputs/main/test-dpo --grpo-eval outputs/main/test-grpo --out outputs/main/audit-sample
+# 先训练共享 SFT，然后用对齐池前 64 题预跑
+r=outputs/pilot
+python -m src sft --gpus 0,1,2,3 --out "$r/sft"
+python -m src pairs --gpus 0,1,2,3 --sft "$r/sft/model" --limit 64 --out "$r/pairs"
+python -m src dpo --gpus 0,1,2,3 --sft "$r/sft/model" --pairs "$r/pairs" --limit 64 --out "$r/dpo"
+python -m src grpo --gpus 0,1,2,3 --sft "$r/sft/model" --limit 64 --out "$r/grpo"
+# 下方统一用不连续的两张卡评测。只选一张时，三条命令都可以改为 --gpus 3
+python -m src evaluate --gpus 0,2 --method sft --sft "$r/sft/model" --out "$r/validation-sft"
+python -m src evaluate --gpus 0,2 --method dpo --sft "$r/sft/model" --adapter "$r/dpo/adapter" --out "$r/validation-dpo"
+python -m src evaluate --gpus 0,2 --method grpo --sft "$r/sft/model" --adapter "$r/grpo/adapter" --out "$r/validation-grpo"
+RUN=pilot sh scripts/score.sh validation
 ```
 
-评审用 `blind.csv`，先独立解题，再用 0 或 1 填写 `math_correct`、`reasoning_supports_answer` 和 `format_valid`，在 `notes` 记录原因。提交填完的副本为 `annotations.csv`。模型映射在 `private_key.jsonl`，用于复核后汇总。代表性成功和失败案例可在逐题输出及自动筛出的 `cases.jsonl` 中人工选取。
+若预跑未形成有效偏好对，查看 `pairs/candidates.jsonl` 和 `pairs/metrics.json`，在新目录使用更长的固定前缀重新采样。三条对齐命令的 `--limit` 必须一致。正式主实验省略 `--limit`。DPO 重用偏好对，GRPO 每轮重新生成。同一张对照表的各组评测建议使用相同显卡列表、推理批量和采样种子。
+
+## 3. 多卡与显存
+
+`--gpus` 是逗号分隔的物理编号列表，可放在 GPU 子命令之前或之后。显式传参会设置 CUDA_VISIBLE_DEVICES，请只传获分配的卡。不传时使用当前可见列表的第一张卡，未设置列表时使用 0。多卡命令内部自动调用 torchrun，无需再套一层启动器。
+
+| 阶段 | 每卡微批 | 单卡 / 双卡 / 四卡梯度累积 | 目标全局批量 |
+| --- | ---: | ---: | ---: |
+| SFT | 1 条 | 16 / 8 / 4 | 16 条 |
+| DPO | 1 对 | 16 / 8 / 4 | 16 对 |
+| GRPO | 1 条回答 | 16 / 8 / 4 | 16 条回答，共 4 题 |
+
+- 训练由 TRL 和 Accelerate 使用 NCCL DDP 同步梯度。每卡保存完整模型副本，使用 LoRA、SDPA、梯度检查点和 BF16，设备不支持 BF16 时回退至 FP16。
+- 每次 GRPO 生成每卡完整回答一题，每题 4 条。题数须能被所选卡数整除，避免隐式丢题。2,500 题可直接用 1、2、4 卡。三卡对齐实验可统一传 `--limit 2499`，此时 GRPO 全局批量为 12 条，SFT 和 DPO 为 15 条。非整批的 SFT 和 DPO 在分布式采样时可能补齐少量样本。
+- 离线配对和评测逐题分卡，不补齐尾批。每卡每批 32 题，贪心解码时最多生成 32 条回答，每题采样 4 次时最多生成 128 条回答。显存不足时可将 `generation_questions_per_batch` 降至 16 或 8。不同卡数或批量会改变随机采样序列。训练默认种子为 42，评测为 43。
+- `metrics.json` 记录实际全局批量、步数、训练 token 等。阶段墙钟取各进程最大耗时，GPU 小时按墙钟小时乘卡数，显存取单卡峰值的最大值。DPO 成本包含离线采样和训练。用 `comparison.json` 的 `relative_gpu_hour_gap` 核对预算差距，`relative_wall_time_gap` 单列耗时差距。
+
+## 4. 冻结后评测与重建最终表
+
+仅在数据、验证器、超参、解码和检查点冻结后使用官方测试集，`--allow-test` 放在脚本第一个参数。评分读取原始预测和训练记录，无须 GPU。
 
 ```sh
-# 完成盲审后，按模型映射汇总人工标注与自动评分的一致性，并导出分歧案例。
-CUDA_VISIBLE_DEVICES=0 python -m src audit-score --key outputs/main/audit-sample/private_key.jsonl --annotations outputs/main/audit-sample/annotations.csv --out outputs/main/audit-report
+export RUN=main
+sh scripts/evaluate.sh --allow-test --gpus 0,1,2,3
+sh scripts/score.sh test
+# 已有结果时使用新目录独立复算
+sh scripts/score.sh test outputs/main/test-recheck
 ```
 
-`aggregate` 从原始回答重新评分，生成 `results.csv`、`paired_bootstrap.json`、分模型重评分 JSONL 和计算成本摘要。置信区间反映这次训练结果对测试题抽样的敏感性。正式提交可保留原始输出、运行配置和环境文件，模型和数据需记录 revision、哈希和获取方式。TRL 版本固定是为了复现 GRPO 的分组采样与日志接口。
+最终表为 [scripts/score.sh](scripts/score.sh) 调用 [src/report.py](src/report.py) 生成的 `outputs/main/test-report/results.csv`。同目录包含三组重评分 JSONL、配对 bootstrap 置信区间和成本比较。单个种子的区间只反映题目抽样波动。
+
+```sh
+r=outputs/main
+python -m src audit-export --sft-eval "$r/test-sft" --dpo-eval "$r/test-dpo" --grpo-eval "$r/test-grpo" --out "$r/audit-sample"
+# 独立完成 blind.csv 标注并另存为 annotations.csv 后执行
+python -m src audit-score --key "$r/audit-sample/private_key.jsonl" --annotations "$r/audit-sample/annotations.csv" --out "$r/audit-report"
+```
+
+每种方法随机抽 60 条贪心回答。盲审者独立解题后用 0 或 1 标注数学正确性、推理是否支持结论、格式有效性，并在 notes 说明原因。保留原始标注、映射和 `cases.jsonl`，不要提前向评审展示映射。
+
+## 5. 按任务书第六节提交
+
+仓库根目录对应 `组号_题目编号_项目简称/`，打包时改用实际组号或个人姓名，题目编号为 5。另有任务书 PDF 和执行计划作为工作参考。
+
+| 路径 | 内容 |
+| --- | --- |
+| README.md、requirements.txt、[CONTRIBUTION.md](CONTRIBUTION.md) | 复现说明、依赖和实际成员分工 |
+| configs/、src/、scripts/ | 配置、源代码、数据处理与训练评测脚本 |
+| data/ | 数据说明、格式样例、划分与校验清单 |
+| [outputs/](outputs/README.md) | 原始预测、偏好对、GRPO 组记录、结果表和评分文件 |
+| [logs/](logs/README.md) | 各阶段运行摘要、训练日志、失败记录和环境清单 |
+| report.pdf、slides.pdf | 最终报告和汇报材料，完成后放在根目录，汇报材料还需单独提交 |
+
+生成的数据、输出与日志默认由 Git 忽略。提交压缩包时应另行纳入所需清单、原始预测、评分和日志。报告附录需说明工具使用情况。项目依赖 TRL 0.19.1 的 GRPO 采样实现，不保证跨版本或跨硬件逐 token 一致。
 
 ## 来源
 

@@ -1,13 +1,17 @@
 import argparse
+import os
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .common import VERIFIER_VERSION, dump_json, file_hash, read_json, read_rows, score
+from . import parallel
 
 
 def parser():
     cli = argparse.ArgumentParser(description="GSM8K SFT, offline DPO and online GRPO")
     cli.add_argument("--config", type=Path, default=Path("configs/main.json"))
+    cli.add_argument("--gpus", type=parallel.gpu_list, help="GPU indices, e.g. 0,1,2,3")
     commands = cli.add_subparsers(dest="command", required=True)
 
     prepare = commands.add_parser("prepare")
@@ -19,7 +23,9 @@ def parser():
     for name in ("sft", "pairs", "dpo", "grpo", "evaluate", "aggregate", "audit-export", "audit-score"):
         command = commands.add_parser(name)
         command.add_argument("--out", type=Path, required=True)
-        if name in {"sft", "pairs", "dpo", "grpo", "evaluate"}:
+        if name in parallel.GPU_STAGES:
+            command.add_argument("--gpus", type=parallel.gpu_list, default=argparse.SUPPRESS,
+                                 help="Comma-separated GPU indices, default: first visible GPU")
             command.add_argument("--data", type=Path, default=Path("data/gsm8k"))
         if name in {"pairs", "dpo", "grpo", "evaluate"}:
             command.add_argument("--sft", type=Path, required=True)
@@ -91,19 +97,51 @@ def run(args, config):
     if command == "audit-export" and args.per_method < 1:
         raise ValueError("--per-method must be positive")
 
-    args.out.mkdir(parents=True, exist_ok=False)
-    sources = Path(__file__).parent.glob("*.py")
-    dump_json(args.out / "run.json", {
-        "started_utc": datetime.now(timezone.utc).isoformat(),
-        "arguments": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
-        "config": config, "verifier_version": VERIFIER_VERSION,
-        "source_sha256": {path.name: file_hash(path) for path in sorted(sources)},
-        "data_manifest_sha256": file_hash(args.data / "manifest.json") if hasattr(args, "data") else None,
-    })
+    if command in parallel.GPU_STAGES:
+        parallel.setup(args.gpus)
+    try:
+        run_recorded(args, config)
+    finally:
+        if command in parallel.GPU_STAGES:
+            parallel.finish()
+
+
+def run_recorded(args, config):
+    output_root = Path("outputs").resolve()
+    out = args.out.resolve()
+    args.logs = (Path("logs") / out.relative_to(output_root)
+                 if out.is_relative_to(output_root) else out / "logs")
+    if parallel.rank() == 0:
+        manifest_hash = file_hash(args.data / "manifest.json") if hasattr(args, "data") else None
+        if args.logs.exists():
+            raise FileExistsError(f"Choose a new run name to preserve {args.logs}")
+        args.out.mkdir(parents=True, exist_ok=False)
+        args.logs.mkdir(parents=True, exist_ok=False)
+        sources = Path(__file__).parent.glob("*.py")
+        dump_json(args.out / "run.json", {
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+            "arguments": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
+            "config": config, "verifier_version": VERIFIER_VERSION,
+            "world_size": parallel.world_size(), "visible_devices": os.getenv("CUDA_VISIBLE_DEVICES"),
+            "source_sha256": {path.name: file_hash(path) for path in sorted(sources)},
+            "data_manifest_sha256": manifest_hash,
+        })
+    parallel.barrier()
     try:
         run_stage(args, config)
+        parallel.barrier()
+        if parallel.rank() == 0:
+            metrics = args.out / "metrics.json"
+            dump_json(args.logs / "summary.json", {
+                "finished_utc": datetime.now(timezone.utc).isoformat(), "output": str(args.out),
+                "world_size": parallel.world_size(),
+                "phases": read_json(metrics)["phases"] if metrics.exists() else {},
+            })
     except BaseException as error:
-        dump_json(args.out / "failure.json", {"type": type(error).__name__, "message": str(error)})
+        failure = {"type": type(error).__name__, "message": str(error), "traceback": traceback.format_exc()}
+        dump_json(args.logs / f"failure-{parallel.rank()}.json", failure)
+        if parallel.rank() == 0:
+            dump_json(args.out / "failure.json", failure)
         raise
 
 

@@ -1,6 +1,14 @@
 /.cache/
-/data/
-/outputs/
+/data/*
+!/data/README.md
+!/data/example.jsonl
+/outputs/*
+!/outputs/README.md
+/logs/*
+!/logs/README.md
 __pycache__/
 /.vscode/
 /reports/
+/outputs/
+/logs/
+/data/
