@@ -34,7 +34,7 @@ def fixture(root):
     dump_json(root / "config.json", config)
     manifest = {"counts": {}, "split_files": {}, "model_dir": str(base)}
     # Four GPUs see eight questions each in the first rollout and one in the tail.
-    for split, count in (("sft", 32), ("validation", 5), ("alignment", 36)):
+    for split, count in (("sft", 32), ("validation", 5), ("alignment", 68)):
         rows = [dict(id=f"{split}-{i}", question="1 + 1", gold="2", completion="#### 2") for i in range(count)]
         path = root / f"{split}.jsonl"
         write_rows(path, rows)
@@ -84,14 +84,15 @@ def check(root, gpus):
         assert len(read_rows(path / "predictions.jsonl")) == 25
         assert read_json(path / "metrics.json")["phases"]["evaluation"]["wall_seconds"] > 0
     assert list(dpo["phases"]) == ["optimization"]
-    grpo = stage("grpo", "grpo", "--sft", model)
+    grpo = stage("grpo", "grpo", "--sft", model, "--validate-thirds")
     assert grpo["group_count"] == len(rows)
     groups = read_rows(root / "grpo/groups.jsonl")
     assert [g["id"] for g in groups] == [r["id"] for r in rows]
     assert all(len(g["completions"]) == 4 for g in groups)
     if len(gpus.split(",")) == 4:
-        assert grpo["global_batch_size"] == 128 and grpo["optimizer_steps"] == 2
-        assert [g["step"] for g in groups] == [0] * 32 + [1] * 4
+        assert grpo["global_batch_size"] == 128 and grpo["optimizer_steps"] == 3
+        assert grpo["validation_steps"] == [1, 2]
+        assert [g["step"] for g in groups] == [0] * 32 + [1] * 32 + [2] * 4
     report_args = []
     for method in ("sft", "dpo", "grpo"):
         adapter = [] if method == "sft" else ["--adapter", root / method / "adapter"]
@@ -104,6 +105,7 @@ def check(root, gpus):
                     "--pairs", pairs, "--out", root / "report", *report_args], check=True)
     assert len((root / "report/results.csv").read_text().splitlines()) == 4
     assert len((root / "report/dpo_validation.csv").read_text().splitlines()) == 4
+    assert len((root / "report/grpo_validation.csv").read_text().splitlines()) == 4
     print("GPU smoke test passed", gpus)
 
 

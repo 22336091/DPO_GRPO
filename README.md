@@ -96,6 +96,32 @@ bash scripts/dpo_6epochs.sh --gpus 0,1,2,3 42 43 44
 
 42 对应 `outputs/main`，43、44 对应 `outputs/main_seed43`、`outputs/main_seed44`。若已跑完 42，可在命令末尾只写 `43 44`。脚本按种子顺序运行，仅评测验证集。结果保存在 `outputs/dpo_6epochs_seed<种子>/validation-report/`。查看 `dpo_validation.csv` 比较第 2、4、6 个 epoch 的表现。`results.csv` 中的 DPO 成本计入原单轮采样一次和本次六个 epoch 的训练，排除验证耗时。只统计新增训练成本时请查看对应的 `dpo/metrics.json`。
 
+### GRPO 训练批量与策略更新频率消融
+
+在仓库根目录运行。默认从 `outputs/main/grpo/run.json` 读取 Seed 42 的原始配置，复用主实验 A 的 SFT 权重和验证结果。每组都从同一 SFT 重新初始化 LoRA，遍历 2500 道题一次，每题采样 4 个回答。训练微批量为每卡 2 条回答。每批生成的回答在一次参数更新前全部用完，最后不足一批的题目也参与训练。
+
+| 组别 | 四卡时每卡生成题数 | 全局回答数/更新 | 四卡梯度累积 | 更新次数 |
+|---|---:|---:|---:|---:|
+| A（已有） | 8 | 128 | 16 | 79 |
+| B | 4 | 64 | 8 | 157 |
+| C | 2 | 32 | 4 | 313 |
+| D | 1 | 16 | 2 | 625 |
+
+```sh
+# 在四张卡上依次训练 B、C、D，只评测验证集
+python -m scripts.grpo_ablation --seed 42 --gpus 0,1,2,3
+# 也可以指定子集。43 和 44 会复用对应的 main_seed43 和 main_seed44
+python -m scripts.grpo_ablation --seed 43 --variants B C --gpus 0,1,2,3
+# 只从已完成的结果重建对照表
+python -m scripts.grpo_ablation --seed 42 --report-only
+```
+
+每组按实际更新步数的 1/3、2/3 保存适配器并验证，结束后再验证。训练阶段计时排除验证及中途适配器保存。脚本跳过已完成汇总的组，保留未完成的目录，不自动覆盖或续训。为保持与主实验相同的并行方式，建议使用四卡。
+
+- `outputs/grpo_ablation_seed42/comparison.csv` 汇总 A 和已经完成的各组最终验证指标、训练成本及零优势更新次数。
+- `B_updates.csv` 等文件按更新步记录全对、全错、混合组数量、平均奖励、KL、梯度范数和学习率。零优势更新指该步没有混合组，KL 正则项仍可能提供梯度。
+- `B/config.json` 保存实际配置，`B/validation-report/grpo_validation.csv` 列出三次验证结果。C、D 目录结构相同。
+
 ## 3. 多卡与显存
 
 `--gpus` 是逗号分隔的物理编号列表，可放在 GPU 子命令之前或之后。显式传参会设置 CUDA_VISIBLE_DEVICES，请只传获分配的卡。不传时使用当前可见列表的第一张卡，未设置列表时使用 0。多卡命令内部自动调用 torchrun，无需再套一层启动器。

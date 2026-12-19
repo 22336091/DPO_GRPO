@@ -35,7 +35,7 @@ def parser():
             command.add_argument("--epochs", type=int, default=1)
         if name == "pairs":
             command.add_argument("--rounds", type=int, default=1, help="Independent groups per alignment question")
-        if name == "dpo":
+        if name in {"dpo", "grpo"}:
             command.add_argument("--validate-thirds", action="store_true", help="Validate at 1/3 and 2/3 of optimizer steps")
         if name == "evaluate":
             command.add_argument("--split", choices=["validation", "test"], default="validation")

@@ -59,10 +59,11 @@ class CountedSFT(TokenCounter, SFTTrainer):
     pass
 
 
-class DPOValidation(TrainerCallback):
+class AlignmentValidation(TrainerCallback):
     """Evaluate the live adapter without advancing training RNG or its cost timer."""
 
     def __init__(self, args, config, parent_sha):
+        self.method = args.command
         self.out = args.out
         self.config = config
         self.parent_sha = parent_sha
@@ -86,12 +87,12 @@ class DPOValidation(TrainerCallback):
 
         step = state.global_step
         out = self.out / f"validation-step-{step}"
-        meta = {"method": "dpo", "split": "validation", "step": step, "max_steps": state.max_steps,
+        meta = {"method": self.method, "split": "validation", "step": step, "max_steps": state.max_steps,
                 "parent_sha": self.parent_sha, "sft_sha": self.parent_sha, "phases": {}}
         devices = [model.device.index] if model.device.type == "cuda" else []
         with self.pause(), torch.random.fork_rng(devices=devices):
             if state.is_world_process_zero:
-                print(f"DPO validation at step {step}/{state.max_steps}", flush=True)
+                print(f"{self.method.upper()} validation at step {step}/{state.max_steps}", flush=True)
                 out.mkdir()
                 model.save_pretrained(out / "adapter")
                 meta["adapter_sha"] = meta["checkpoint_sha"] = checkpoint_hash(out / "adapter")
@@ -364,8 +365,8 @@ def train(args, config, rows, probe, pairs=None):
                               settings["gradient_accumulation_steps"] * parallel.world_size()),
     }
     validation = None
-    if method == "dpo" and args.validate_thirds:
-        validation = DPOValidation(args, config, stats["parent_sha"])
+    if getattr(args, "validate_thirds", False):
+        validation = AlignmentValidation(args, config, stats["parent_sha"])
         callbacks.append(validation)
     if method == "sft":
         trainer = CountedSFT(

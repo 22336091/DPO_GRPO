@@ -128,15 +128,18 @@ def aggregate(args, config):
         "relative_gpu_hour_gap": relative_gap("train_gpu_hours"),
     })
     if next(iter(splits)) == "validation":
-        if dpo_metrics.get("validation_steps"):
+        for method in ("dpo", "grpo"):
+            metrics = dpo_metrics if method == "dpo" else grpo_metrics
+            if not metrics.get("validation_steps"):
+                continue
             curve = []
-            checkpoints = [(step, args.dpo_run / f"validation-step-{step}") for step in dpo_metrics["validation_steps"]]
-            checkpoints.append((dpo_metrics["optimizer_steps"], args.dpo_eval))
+            checkpoints = [(step, runs[method][-1] / f"validation-step-{step}") for step in metrics["validation_steps"]]
+            checkpoints.append((metrics["optimizer_steps"], evaluations[method]))
             for step, path in checkpoints:
                 scores, _, _ = prediction_metrics(predictions(path), ids, count)
                 seconds = read_json(path / "metrics.json")["phases"]["evaluation"]["wall_seconds"]
                 curve.append({"step": step, "validation_seconds": seconds, **scores})
-            with (args.out / "dpo_validation.csv").open("w", encoding="utf-8", newline="") as stream:
+            with (args.out / f"{method}_validation.csv").open("w", encoding="utf-8", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=list(curve[0]))
                 writer.writeheader()
                 writer.writerows(curve)
