@@ -1,5 +1,6 @@
 """Offline GPU integration check with a random miniature Qwen2 and synthetic rows."""
 import argparse
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -89,33 +90,17 @@ def check(root, gpus):
     groups = read_rows(root / "grpo/groups.jsonl")
     assert [g["id"] for g in groups] == [r["id"] for r in rows]
     assert all(len(g["completions"]) == 4 for g in groups)
-    if len(gpus.split(",")) == 4:
-        assert grpo["global_batch_size"] == 128 and grpo["optimizer_steps"] == 3
-        assert grpo["generation_batch_size"] == 128 and grpo["rollout_count"] == 3
-        assert grpo["validation_steps"] == [1, 2]
-        assert [g["step"] for g in groups] == [0] * 32 + [1] * 32 + [2] * 4
-        assert [g["rollout_step"] for g in groups] == [0] * 32 + [1] * 32 + [2] * 4
     workers = len(gpus.split(","))
     if workers in (1, 2, 4):
-        decoupled_cfg = read_json(root / "config.json")
-        decoupled_cfg["grpo_generation_questions_per_batch"] = 128 // (workers * decoupled_cfg["num_generations"])
-        decoupled_cfg["grpo"]["target_global_batch_size"] = 16
-        dump_json(root / "decoupled.json", decoupled_cfg)
-        print("Checking grpo-decoupled", flush=True)
-        subprocess.run([sys.executable, "-m", "src", "--config", root / "decoupled.json", "grpo",
-                        "--gpus", gpus, "--data", root, "--sft", model, "--validate-thirds",
-                        "--out", root / "grpo-decoupled"], check=True)
-        decoupled = read_json(root / "grpo-decoupled/metrics.json")
-        assert decoupled["group_count"] == len(rows)
-        assert decoupled["generation_batch_size"] == 128 and decoupled["global_batch_size"] == 16
-        assert decoupled["rollout_count"] == 3 and decoupled["optimizer_steps"] == 17
-        assert decoupled["validation_steps"] == [6, 11]
-        dgroups = read_rows(root / "grpo-decoupled/groups.jsonl")
-        assert [g["id"] for g in dgroups] == [r["id"] for r in rows]
-        assert [g["step"] for g in dgroups] == [i // 4 for i in range(len(rows))]
-        assert [g["rollout_step"] for g in dgroups] == [0] * 32 + [8] * 32 + [16] * 4
-        dlogs = read_rows(root / "grpo-decoupled/logs/train.jsonl")
-        assert sum("loss" in line for line in dlogs) == 17
+        gen_questions = 8 * workers
+        updates_per_rollout = gen_questions // 4
+        assert grpo["generation_batch_size"] == gen_questions * 4 and grpo["global_batch_size"] == 16
+        assert grpo["rollout_count"] == math.ceil(len(rows) / gen_questions) and grpo["optimizer_steps"] == 17
+        assert grpo["validation_steps"] == [6, 11]
+        assert [g["step"] for g in groups] == [i // 4 for i in range(len(rows))]
+        assert [g["rollout_step"] for g in groups] == [(i // gen_questions) * updates_per_rollout for i in range(len(rows))]
+        glogs = read_rows(root / "grpo/logs/train.jsonl")
+        assert sum("loss" in line for line in glogs) == 17
     report_args = []
     for method in ("sft", "dpo", "grpo"):
         adapter = [] if method == "sft" else ["--adapter", root / method / "adapter"]

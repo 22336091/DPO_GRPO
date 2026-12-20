@@ -7,9 +7,23 @@ import subprocess
 import sys
 from pathlib import Path
 
-from scripts.grpo_decoupled import completed, log_dir, write_csv
 from src.common import read_json, read_rows
 from src.parallel import gpu_list
+
+
+def write_csv(path, rows):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def log_dir(run):
+    return Path("logs") / run.relative_to("outputs")
+
+
+def completed(run, stage):
+    return (log_dir(run) / stage / "summary.json").exists()
 
 LR_CONFIGS = {
     "1e-5": (1e-5, Path("configs/dpo_lr1e5.json")),
@@ -157,9 +171,12 @@ def main():
 
     base = Path("outputs/main")
     root = Path("outputs/dpo_lr_sweep_seed42")
-    main_cfg = read_json(base / "dpo/run.json")["config"]
-    if main_cfg["seed"] != 42:
-        cli.error("Expected seed 42 in outputs/main/dpo")
+    main_cfg = read_json(Path("configs/main.json"))
+    dpo_run_cfg = read_json(base / "dpo/run.json")["config"]
+    if main_cfg["seed"] != 42 or dpo_run_cfg["seed"] != 42:
+        cli.error("Expected seed 42 in configs/main.json and outputs/main/dpo")
+    if {k: v for k, v in dpo_run_cfg.items() if k != "grpo"} != {k: v for k, v in main_cfg.items() if k != "grpo"}:
+        cli.error("outputs/main/dpo config differs from configs/main.json outside grpo settings")
     pairs = read_json(base / "pairs/metrics.json")
     if pairs.get("sampling_rounds", 1) != 1 or pairs["generated_answers"] != 4 * main_cfg["alignment_size"]:
         cli.error("Expected one round of four answers per alignment question in outputs/main/pairs")
