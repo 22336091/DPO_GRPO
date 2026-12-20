@@ -1,0 +1,186 @@
+"""Run a Seed-42 main DPO learning-rate sweep (1e-5, 2e-5, 5e-5, 1e-4) reusing outputs/main/pairs."""
+import argparse
+import csv
+import math
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+from scripts.grpo_decoupled import completed, log_dir, write_csv
+from src.common import read_json, read_rows
+from src.parallel import gpu_list
+
+LR_CONFIGS = {
+    "1e-5": (1e-5, Path("configs/dpo_lr1e5.json")),
+    "2e-5": (2e-5, Path("configs/dpo_lr2e5.json")),
+    "5e-5": (5e-5, Path("configs/dpo_lr5e5.json")),
+    "1e-4": (1e-4, Path("configs/dpo_lr1e4.json")),
+}
+
+
+def verify_config(cfg, main_cfg, expected_lr):
+    if cfg["seed"] != 42:
+        raise ValueError(f"Expected seed 42 in config, got {cfg['seed']}")
+    if not math.isclose(cfg["dpo"]["learning_rate"], expected_lr, rel_tol=0.0, abs_tol=1e-12):
+        raise ValueError(f"Expected dpo.learning_rate == {expected_lr}, got {cfg['dpo']['learning_rate']}")
+    if cfg["dpo"]["target_global_batch_size"] != 16:
+        raise ValueError(f"Expected dpo.target_global_batch_size == 16, got {cfg['dpo']['target_global_batch_size']}")
+    baseline = {**main_cfg, "dpo": {**main_cfg["dpo"], "learning_rate": cfg["dpo"]["learning_rate"]}}
+    if cfg != baseline:
+        raise ValueError("Sweep config differs from configs/main.json outside dpo.learning_rate")
+
+
+def collect_dpo_updates(run):
+    metrics = read_json(run / "dpo/metrics.json")
+    rows = [row for row in read_rows(log_dir(run) / "dpo/train.jsonl") if "loss" in row]
+    if len(rows) != metrics["optimizer_steps"]:
+        raise ValueError(f"Unexpected DPO logged steps in {run}: {len(rows)} != {metrics['optimizer_steps']}")
+    updates = [
+        dict(
+            step=row["step"],
+            loss=row["loss"],
+            grad_norm=row["grad_norm"],
+            learning_rate=row["learning_rate"],
+            rewards_chosen=row.get("rewards/chosen"),
+            rewards_rejected=row.get("rewards/rejected"),
+            rewards_margins=row.get("rewards/margins"),
+            rewards_accuracies=row.get("rewards/accuracies"),
+            logps_chosen=row.get("logps/chosen"),
+            logps_rejected=row.get("logps/rejected"),
+        )
+        for row in rows
+    ]
+    return metrics, updates
+
+
+def summarize_split(root, base, split):
+    candidates = [("5e-6", base)] + [(label, root / label) for label in LR_CONFIGS]
+    summary = []
+    for label, run in candidates:
+        report = run / f"{split}-report/results.csv"
+        if not report.exists():
+            continue
+        with report.open(encoding="utf-8") as stream:
+            result = next(row for row in csv.DictReader(stream) if row["method"] == "dpo")
+        metrics, updates = collect_dpo_updates(run)
+        write_csv(root / f"{label}_updates.csv", updates)
+        run_cfg = read_json(run / "dpo/run.json")["config"]
+        grad_norms = [row["grad_norm"] for row in updates]
+        tail = updates[-min(10, len(updates)):]
+        summary.append(dict(
+            lr_label=label,
+            learning_rate=run_cfg["dpo"]["learning_rate"],
+            global_batch_size=metrics["global_batch_size"],
+            pair_count=metrics["pair_count"],
+            **result,
+            dpo_optimization_seconds=metrics["phases"]["optimization"]["wall_seconds"],
+            first_loss=updates[0]["loss"],
+            last10_mean_loss=statistics.mean(row["loss"] for row in tail),
+            min_loss=min(row["loss"] for row in updates),
+            last10_reward_margin=statistics.mean(row["rewards_margins"] for row in tail),
+            last10_reward_accuracy=statistics.mean(row["rewards_accuracies"] for row in tail),
+            last10_logp_chosen=statistics.mean(row["logps_chosen"] for row in tail),
+            last10_logp_rejected=statistics.mean(row["logps_rejected"] for row in tail),
+            mean_grad_norm=statistics.mean(grad_norms),
+            max_grad_norm=max(grad_norms),
+            clipped_grad_steps=sum(norm >= 1.0 for norm in grad_norms),
+        ))
+    if summary:
+        target = root / f"comparison_{split}.csv"
+        write_csv(target, summary)
+        return target
+    return None
+
+
+def run_lr(root, base, main_cfg, label, gpus, allow_test):
+    expected_lr, cfg_path = LR_CONFIGS[label]
+    cfg = read_json(cfg_path)
+    verify_config(cfg, main_cfg, expected_lr)
+
+    out = root / label
+    out.mkdir(exist_ok=True)
+    command = [sys.executable, "-m", "src", "--config", cfg_path]
+    shared = ["--gpus", gpus, "--sft", base / "sft/model"]
+    print(f"DPO LR sweep seed=42: lr={label} (1 round, 1 epoch, bs=16, config={cfg_path})", flush=True)
+
+    if not completed(out, "dpo"):
+        subprocess.run(
+            [*command, "dpo", *shared, "--pairs", base / "pairs", "--epochs", "1",
+             "--validate-thirds", "--out", out / "dpo"],
+            check=True,
+        )
+    else:
+        print(f"LR {label}: dpo training already completed, skipping")
+
+    if not completed(out, "validation-dpo"):
+        subprocess.run(
+            [*command, "evaluate", *shared, "--method", "dpo", "--split", "validation",
+             "--adapter", out / "dpo/adapter", "--out", out / "validation-dpo"],
+            check=True,
+        )
+    if not completed(out, "validation-report"):
+        subprocess.run(
+            [*command, "aggregate", "--pairs", base / "pairs", "--sft-run", base / "sft",
+             "--dpo-run", out / "dpo", "--grpo-run", base / "grpo",
+             "--sft-eval", base / "validation-sft", "--dpo-eval", out / "validation-dpo",
+             "--grpo-eval", base / "validation-grpo", "--out", out / "validation-report"],
+            check=True,
+        )
+
+    if allow_test:
+        if not completed(out, "test-dpo"):
+            subprocess.run(
+                [*command, "evaluate", *shared, "--method", "dpo", "--split", "test", "--allow-test",
+                 "--adapter", out / "dpo/adapter", "--out", out / "test-dpo"],
+                check=True,
+            )
+        if not completed(out, "test-report"):
+            subprocess.run(
+                [*command, "aggregate", "--pairs", base / "pairs", "--sft-run", base / "sft",
+                 "--dpo-run", out / "dpo", "--grpo-run", base / "grpo",
+                 "--sft-eval", base / "test-sft", "--dpo-eval", out / "test-dpo",
+                 "--grpo-eval", base / "test-grpo", "--out", out / "test-report"],
+                check=True,
+            )
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--lrs", nargs="+", choices=list(LR_CONFIGS), default=list(LR_CONFIGS))
+    cli.add_argument("--gpus", type=gpu_list, default="0,1,2,3")
+    cli.add_argument("--allow-test", action="store_true", help="Also evaluate frozen official test split")
+    cli.add_argument("--report-only", action="store_true", help="Rebuild tables from completed runs")
+    args = cli.parse_args()
+    if not args.report_only and len(args.gpus.split(",")) not in (1, 2, 4):
+        cli.error("Use 1, 2 or 4 GPUs so DPO global_batch_size remains 16")
+
+    base = Path("outputs/main")
+    root = Path("outputs/dpo_lr_sweep_seed42")
+    main_cfg = read_json(base / "dpo/run.json")["config"]
+    if main_cfg["seed"] != 42:
+        cli.error("Expected seed 42 in outputs/main/dpo")
+    pairs = read_json(base / "pairs/metrics.json")
+    if pairs.get("sampling_rounds", 1) != 1 or pairs["generated_answers"] != 4 * main_cfg["alignment_size"]:
+        cli.error("Expected one round of four answers per alignment question in outputs/main/pairs")
+
+    root.mkdir(exist_ok=True)
+    if not args.report_only:
+        for label in args.lrs:
+            run_lr(root, base, main_cfg, label, args.gpus, args.allow_test)
+            summarize_split(root, base, "validation")
+            if args.allow_test:
+                summarize_split(root, base, "test")
+
+    val_table = summarize_split(root, base, "validation")
+    if val_table:
+        print("=== Validation DPO LR sweep comparison (seed 42) ===")
+        print(val_table.read_text(encoding="utf-8"))
+    test_table = summarize_split(root, base, "test")
+    if test_table:
+        print("=== Test DPO LR sweep comparison (seed 42) ===")
+        print(test_table.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    main()

@@ -157,6 +157,7 @@ class LoggedGRPO(TokenCounter, GRPOTrainer):
     def __init__(self, *args, output_dir, **kwargs):
         self.run_path = output_dir
         self.rollout_seconds = 0.0
+        self.rollout_count = 0
         self.pending_batches = deque()
         self.accumulation_scale = 1.0
         super().__init__(*args, **kwargs)
@@ -169,11 +170,17 @@ class LoggedGRPO(TokenCounter, GRPOTrainer):
         questions = self.args.generation_batch_size // (workers * self.num_generations)
         micro = self.args.per_device_train_batch_size
         per_update = micro * self.args.gradient_accumulation_steps // self.num_generations
+        if questions > per_update and questions % per_update:
+            raise ValueError("Decoupled GRPO requires generation_batch_size to be a multiple of global_batch_size")
         batches = []
         start = 0
         while start < len(local):
-            # Never carry generated answers across an optimizer update.
-            stop = start + min(questions, per_update - start % per_update)
+            if questions > per_update:
+                # Decoupled rollout: one generation batch feeds multiple optimizer updates.
+                stop = min(len(local), start + questions)
+            else:
+                # Coupled rollout: never carry generated answers across an optimizer update.
+                stop = start + min(questions, per_update - start % per_update)
             indices = [i for i in local[start:stop] for _ in range(self.num_generations)]
             # One loader step per training microbatch, including the short final rollout.
             batches.extend([indices] * (len(indices) // micro))
@@ -211,22 +218,37 @@ class LoggedGRPO(TokenCounter, GRPOTrainer):
 
     def _generate_and_score_completions(self, inputs):
         started = perf_counter()
+        self.rollout_count += 1
         rollout = batched_grpo_rollout()
         model = self.accelerator.unwrap_model(self.model)
         # Qwen suppresses the generation cache while checkpointing is active in train mode.
         checkpointing = model.is_gradient_checkpointing
+        decoupled = self.args.steps_per_generation > self.args.gradient_accumulation_steps
         if checkpointing:
             model.gradient_checkpointing_disable()
         try:
             output = rollout(self, inputs)
+            if decoupled and output.get("old_per_token_logps") is None:
+                input_ids = torch.cat([output["prompt_ids"], output["completion_ids"]], dim=1)
+                attention_mask = torch.cat([output["prompt_mask"], output["completion_mask"]], dim=1)
+                logits_to_keep = output["completion_ids"].size(1)
+                with torch.no_grad():
+                    output["old_per_token_logps"] = self._get_per_token_logps(
+                        model, input_ids, attention_mask, logits_to_keep
+                    )
         finally:
             if checkpointing:
                 model.gradient_checkpointing_enable(self.args.gradient_checkpointing_kwargs)
+        if decoupled:
+            old_logps = output.get("old_per_token_logps")
+            if old_logps is None or old_logps.shape != output["completion_ids"].shape:
+                raise ValueError("Decoupled GRPO requires old_per_token_logps matching completion_ids")
         tokenizer = self.processing_class
         masks = output["completion_mask"].tolist()
         tokens = output["completion_ids"].tolist()
         advantages = output["advantages"].tolist()
         size = self.num_generations
+        per_update = self.args.per_device_train_batch_size * self.args.gradient_accumulation_steps // size
         with parallel.shard(self.run_path, "groups").open("a", encoding="utf-8") as stream:
             for start in range(0, len(inputs), size):
                 group = inputs[start:start + size]
@@ -250,8 +272,10 @@ class LoggedGRPO(TokenCounter, GRPOTrainer):
                     expected = [(row["reward"] - mean) / (std + 1e-4) for row in completions]
                 if any(abs(a - b) > 1e-5 for a, b in zip(actual, expected, strict=True)):
                     raise ValueError("GRPO advantages disagree with the shared verifier")
+                update_step = self.state.global_step + (start // size) // per_update
                 write_row(stream, {
-                    "step": self.state.global_step, "id": question_id, "gold": gold,
+                    "step": update_step, "rollout_step": self.state.global_step,
+                    "id": question_id, "gold": gold,
                     "correct_count": count, "advantages": actual, "completions": completions,
                 })
         self.rollout_seconds += perf_counter() - started
@@ -451,6 +475,8 @@ def train(args, config, rows, probe, pairs=None):
         stats["first_logged_kl"] = first_log.get("kl")
     stats["policy_training_tokens"] = int(parallel.reduce_values([trainer.training_tokens], "SUM")[0])
     if method == "grpo":
+        stats["generation_batch_size"] = generation_batch
+        stats["rollout_count"] = int(parallel.reduce_values([trainer.rollout_count], "MAX")[0])
         stats["rollout_scoring_reference_wall_seconds"] = parallel.reduce_values(
             [trainer.rollout_seconds], "MAX"
         )[0]
