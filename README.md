@@ -84,17 +84,29 @@ cat outputs/budget_dpo/validation-report/comparison.json
 - 全部偏好对合并训练 1 个 epoch。按优化器总步数的 1/3 和 2/3 四舍五入，在对应步保存适配器并立即验证，结果位于 `dpo/validation-step-*/`。训练结束后再验证一次。三次都使用主实验验证集、评测种子 43、贪心解码和每题 4 次采样。脚本不会访问官方测试集。
 - `dpo_validation.csv` 列出三个时间点的验证指标及评测秒数。`results.csv` 的 DPO 成本取自 `pairs/metrics.json` 与 `dpo/metrics.json` 的阶段计时之和，排除中途验证、对应适配器保存及最终评测。Trainer 自带的 `train_runtime` 包含中途回调时间，不能直接用作预算。六轮是预算估计，实际差距见 `comparison.json` 的 `relative_gpu_hour_gap`。
 
-### 主实验 DPO 学习率扫描（Seed 42）
+### 主实验 DPO 学习率扫描（Seeds 42 / 43 / 44）
 
-复用主实验 `outputs/main/sft/model` 与单轮偏好对 `outputs/main/pairs`（1 epoch、全局批量 16），在 Seed 42 下对比 `1e-5`、`2e-5`、`5e-5`、`1e-4` 四个学习率（对应配置 `configs/dpo_lr*.json`）与主实验 `5e-6` 基线：
+复用对应种子的主实验 `sft/model` 与单轮偏好对 `pairs`（1 epoch、全局批量 16），对比 `1e-5`、`2e-5`、`5e-5`、`1e-4` 四个学习率（对应配置 `configs/dpo_lr*.json`）与主实验 `5e-6` 基线：
 
 ```sh
-python -m scripts.dpo_lr_sweep --gpus 0,1,2,3
-# 冻结后补充官方测试集评测
-python -m scripts.dpo_lr_sweep --gpus 0,1,2,3 --allow-test
+python -m scripts.dpo_lr_sweep --seeds 42 43 44 --gpus 0,1,2,3
+# 冻结后补充官方测试集评测（已完成阶段自动跳过）
+python -m scripts.dpo_lr_sweep --seeds 42 43 44 --gpus 0,1,2,3 --allow-test
 ```
 
-结果保存在 `outputs/dpo_lr_sweep_seed42/`，汇总表为 `comparison_validation.csv` 和 `comparison_test.csv`，各学习率逐更新步指标保存在 `<lr>_updates.csv`。
+结果保存在 `outputs/dpo_lr_sweep_seed<种子>/`，汇总表为 `comparison_validation.csv` 和 `comparison_test.csv`，各学习率逐更新步指标保存在 `<lr>_updates.csv`。
+
+### 主实验 GRPO 学习率扫描（Seeds 42 / 43 / 44，解耦 128/16）
+
+复用对应种子的主实验 `sft/model` 与解耦采样-训练设置（四卡单次采样批量 128、训练全局批量 16、79 次 rollout / 625 步更新），对比 `1e-5`、`2e-5`、`5e-5`、`1e-4` 四个学习率（对应配置 `configs/grpo_lr*.json`）与主实验 `5e-6` 基线：
+
+```sh
+python -m scripts.grpo_lr_sweep --seeds 42 43 44 --gpus 0,1,2,3
+# 冻结后补充官方测试集评测（已完成阶段自动跳过）
+python -m scripts.grpo_lr_sweep --seeds 42 43 44 --gpus 0,1,2,3 --allow-test
+```
+
+结果保存在 `outputs/grpo_lr_sweep_seed<种子>/`，汇总表为 `comparison_validation.csv` 和 `comparison_test.csv`，各学习率逐更新步指标（含 `is_off_policy`、`kl`、`clip_ratio`、`grad_norm`）保存在 `<lr>_updates.csv`。
 
 ## 3. 多卡与显存
 

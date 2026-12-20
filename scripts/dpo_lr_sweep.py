@@ -1,4 +1,4 @@
-"""Run a Seed-42 main DPO learning-rate sweep (1e-5, 2e-5, 5e-5, 1e-4) reusing outputs/main/pairs."""
+"""Run a main DPO learning-rate sweep (1e-5, 2e-5, 5e-5, 1e-4) reusing outputs/main*/pairs."""
 import argparse
 import csv
 import math
@@ -9,6 +9,13 @@ from pathlib import Path
 
 from src.common import read_json, read_rows
 from src.parallel import gpu_list
+
+LR_SPECS = {
+    "1e-5": (1e-5, "1e5"),
+    "2e-5": (2e-5, "2e5"),
+    "5e-5": (5e-5, "5e5"),
+    "1e-4": (1e-4, "1e4"),
+}
 
 
 def write_csv(path, rows):
@@ -25,24 +32,31 @@ def log_dir(run):
 def completed(run, stage):
     return (log_dir(run) / stage / "summary.json").exists()
 
-LR_CONFIGS = {
-    "1e-5": (1e-5, Path("configs/dpo_lr1e5.json")),
-    "2e-5": (2e-5, Path("configs/dpo_lr2e5.json")),
-    "5e-5": (5e-5, Path("configs/dpo_lr5e5.json")),
-    "1e-4": (1e-4, Path("configs/dpo_lr1e4.json")),
-}
+
+def base_dir(seed):
+    return Path("outputs/main") if seed == 42 else Path(f"outputs/main_seed{seed}")
 
 
-def verify_config(cfg, main_cfg, expected_lr):
-    if cfg["seed"] != 42:
-        raise ValueError(f"Expected seed 42 in config, got {cfg['seed']}")
+def main_config_path(seed):
+    return Path("configs/main.json") if seed == 42 else Path(f"configs/main_seed{seed}.json")
+
+
+def lr_config_path(label, seed):
+    tag = LR_SPECS[label][1]
+    suffix = "" if seed == 42 else f"_seed{seed}"
+    return Path(f"configs/dpo_lr{tag}{suffix}.json")
+
+
+def verify_config(cfg, main_cfg, seed, expected_lr):
+    if cfg["seed"] != seed:
+        raise ValueError(f"Expected seed {seed} in config, got {cfg['seed']}")
     if not math.isclose(cfg["dpo"]["learning_rate"], expected_lr, rel_tol=0.0, abs_tol=1e-12):
         raise ValueError(f"Expected dpo.learning_rate == {expected_lr}, got {cfg['dpo']['learning_rate']}")
     if cfg["dpo"]["target_global_batch_size"] != 16:
         raise ValueError(f"Expected dpo.target_global_batch_size == 16, got {cfg['dpo']['target_global_batch_size']}")
     baseline = {**main_cfg, "dpo": {**main_cfg["dpo"], "learning_rate": cfg["dpo"]["learning_rate"]}}
     if cfg != baseline:
-        raise ValueError("Sweep config differs from configs/main.json outside dpo.learning_rate")
+        raise ValueError(f"Sweep config differs from {main_config_path(seed)} outside dpo.learning_rate")
 
 
 def collect_dpo_updates(run):
@@ -69,7 +83,7 @@ def collect_dpo_updates(run):
 
 
 def summarize_split(root, base, split):
-    candidates = [("5e-6", base)] + [(label, root / label) for label in LR_CONFIGS]
+    candidates = [("5e-6", base)] + [(label, root / label) for label in LR_SPECS]
     summary = []
     for label, run in candidates:
         report = run / f"{split}-report/results.csv"
@@ -107,16 +121,17 @@ def summarize_split(root, base, split):
     return None
 
 
-def run_lr(root, base, main_cfg, label, gpus, allow_test):
-    expected_lr, cfg_path = LR_CONFIGS[label]
+def run_lr(root, base, main_cfg, seed, label, gpus, allow_test):
+    expected_lr = LR_SPECS[label][0]
+    cfg_path = lr_config_path(label, seed)
     cfg = read_json(cfg_path)
-    verify_config(cfg, main_cfg, expected_lr)
+    verify_config(cfg, main_cfg, seed, expected_lr)
 
     out = root / label
     out.mkdir(exist_ok=True)
     command = [sys.executable, "-m", "src", "--config", cfg_path]
     shared = ["--gpus", gpus, "--sft", base / "sft/model"]
-    print(f"DPO LR sweep seed=42: lr={label} (1 round, 1 epoch, bs=16, config={cfg_path})", flush=True)
+    print(f"DPO LR sweep seed={seed}: lr={label} (1 round, 1 epoch, bs=16, config={cfg_path})", flush=True)
 
     if not completed(out, "dpo"):
         subprocess.run(
@@ -125,7 +140,7 @@ def run_lr(root, base, main_cfg, label, gpus, allow_test):
             check=True,
         )
     else:
-        print(f"LR {label}: dpo training already completed, skipping")
+        print(f"Seed {seed} LR {label}: dpo training already completed, skipping")
 
     if not completed(out, "validation-dpo"):
         subprocess.run(
@@ -159,9 +174,45 @@ def run_lr(root, base, main_cfg, label, gpus, allow_test):
             )
 
 
+def run_seed(seed, lrs, gpus, allow_test, report_only):
+    base = base_dir(seed)
+    root = Path(f"outputs/dpo_lr_sweep_seed{seed}")
+    cfg_path = main_config_path(seed)
+    main_cfg = read_json(cfg_path)
+    dpo_run_cfg = read_json(base / "dpo/run.json")["config"]
+    if main_cfg["seed"] != seed or dpo_run_cfg["seed"] != seed:
+        raise ValueError(f"Expected seed {seed} in {cfg_path} and {base}/dpo")
+    if {k: v for k, v in dpo_run_cfg.items() if k != "grpo"} != {k: v for k, v in main_cfg.items() if k != "grpo"}:
+        raise ValueError(f"{base}/dpo config differs from {cfg_path} outside grpo settings")
+    pairs = read_json(base / "pairs/metrics.json")
+    if pairs.get("sampling_rounds", 1) != 1 or pairs["generated_answers"] != 4 * main_cfg["alignment_size"]:
+        raise ValueError(f"Expected one round of four answers per alignment question in {base}/pairs")
+
+    if not report_only:
+        root.mkdir(exist_ok=True)
+        for label in lrs:
+            run_lr(root, base, main_cfg, seed, label, gpus, allow_test)
+            summarize_split(root, base, "validation")
+            if allow_test:
+                summarize_split(root, base, "test")
+    elif not root.exists():
+        print(f"Skipping missing {root} in --report-only mode")
+        return
+
+    val_table = summarize_split(root, base, "validation")
+    if val_table:
+        print(f"=== Validation DPO LR sweep comparison (seed {seed}) ===")
+        print(val_table.read_text(encoding="utf-8"))
+    test_table = summarize_split(root, base, "test")
+    if test_table:
+        print(f"=== Test DPO LR sweep comparison (seed {seed}) ===")
+        print(test_table.read_text(encoding="utf-8"))
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--lrs", nargs="+", choices=list(LR_CONFIGS), default=list(LR_CONFIGS))
+    cli.add_argument("--seeds", nargs="+", type=int, choices=(42, 43, 44), default=[42])
+    cli.add_argument("--lrs", nargs="+", choices=list(LR_SPECS), default=list(LR_SPECS))
     cli.add_argument("--gpus", type=gpu_list, default="0,1,2,3")
     cli.add_argument("--allow-test", action="store_true", help="Also evaluate frozen official test split")
     cli.add_argument("--report-only", action="store_true", help="Rebuild tables from completed runs")
@@ -169,34 +220,8 @@ def main():
     if not args.report_only and len(args.gpus.split(",")) not in (1, 2, 4):
         cli.error("Use 1, 2 or 4 GPUs so DPO global_batch_size remains 16")
 
-    base = Path("outputs/main")
-    root = Path("outputs/dpo_lr_sweep_seed42")
-    main_cfg = read_json(Path("configs/main.json"))
-    dpo_run_cfg = read_json(base / "dpo/run.json")["config"]
-    if main_cfg["seed"] != 42 or dpo_run_cfg["seed"] != 42:
-        cli.error("Expected seed 42 in configs/main.json and outputs/main/dpo")
-    if {k: v for k, v in dpo_run_cfg.items() if k != "grpo"} != {k: v for k, v in main_cfg.items() if k != "grpo"}:
-        cli.error("outputs/main/dpo config differs from configs/main.json outside grpo settings")
-    pairs = read_json(base / "pairs/metrics.json")
-    if pairs.get("sampling_rounds", 1) != 1 or pairs["generated_answers"] != 4 * main_cfg["alignment_size"]:
-        cli.error("Expected one round of four answers per alignment question in outputs/main/pairs")
-
-    root.mkdir(exist_ok=True)
-    if not args.report_only:
-        for label in args.lrs:
-            run_lr(root, base, main_cfg, label, args.gpus, args.allow_test)
-            summarize_split(root, base, "validation")
-            if args.allow_test:
-                summarize_split(root, base, "test")
-
-    val_table = summarize_split(root, base, "validation")
-    if val_table:
-        print("=== Validation DPO LR sweep comparison (seed 42) ===")
-        print(val_table.read_text(encoding="utf-8"))
-    test_table = summarize_split(root, base, "test")
-    if test_table:
-        print("=== Test DPO LR sweep comparison (seed 42) ===")
-        print(test_table.read_text(encoding="utf-8"))
+    for seed in args.seeds:
+        run_seed(seed, args.lrs, args.gpus, args.allow_test, args.report_only)
 
 
 if __name__ == "__main__":
