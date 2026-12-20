@@ -1,6 +1,6 @@
 # 题目五 · GSM8K 上的 DPO 与 GRPO 比较
 
-从 Qwen2.5-0.5B Base 训练一次 SFT 并合并 LoRA。DPO 和 GRPO 共享该模型、对齐题池和[答案验证器](src/common.py)。比较三种方法的通过率、格式有效率、pass@1、pass@4 和 GPU 成本。[执行计划](执行计划.md) 记录研究设计，运行参数以 [configs/main.json](configs/main.json) 为准。
+从 Qwen2.5-0.5B Base 训练一次 SFT 并合并 LoRA。DPO 和 GRPO 共享该模型、对齐题池和[答案验证器](src/common.py)。比较三种方法的通过率、格式有效率、pass@1、pass@4 和 GPU 成本。[实验梳理](实验梳理.md) 汇总全部 4 组 3 种子实验配置与结果，运行参数以 [configs/main.json](configs/main.json) 为准。
 
 ## 1. 环境
 
@@ -80,7 +80,7 @@ cat outputs/budget_dpo/validation-report/results.csv
 cat outputs/budget_dpo/validation-report/comparison.json
 ```
 
-- 固定训练和采样种子 42，各进程沿用种子加进程编号的方式初始化一次，六轮之间不重置随机数。每轮遍历同一批 2500 题，每题生成 4 个回答，共 60000 个回答。只在同题同轮内配对，每个混合组保留一对。跨轮相同的偏好对保留，`pairs/metrics.json` 记录各轮数量和按题目及回答文本去重后的数量。
+- 默认使用种子 42（运行 `seed=43/44` 时传 `--config configs/main_seed43.json` 或 `configs/main_seed44.json` 并配合对应 `BASE_RUN`、`BUDGET_RUN`），各进程沿用种子加进程编号的方式初始化一次，六轮之间不重置随机数。每轮遍历同一批 2500 题，每题生成 4 个回答，共 60000 个回答。只在同题同轮内配对，每个混合组保留一对。跨轮相同的偏好对保留，`pairs/metrics.json` 记录各轮数量和按题目及回答文本去重后的数量。
 - 全部偏好对合并训练 1 个 epoch。按优化器总步数的 1/3 和 2/3 四舍五入，在对应步保存适配器并立即验证，结果位于 `dpo/validation-step-*/`。训练结束后再验证一次。三次都使用主实验验证集、评测种子 43、贪心解码和每题 4 次采样。脚本不会访问官方测试集。
 - `dpo_validation.csv` 列出三个时间点的验证指标及评测秒数。`results.csv` 的 DPO 成本取自 `pairs/metrics.json` 与 `dpo/metrics.json` 的阶段计时之和，排除中途验证、对应适配器保存及最终评测。Trainer 自带的 `train_runtime` 包含中途回调时间，不能直接用作预算。六轮是预算估计，实际差距见 `comparison.json` 的 `relative_gpu_hour_gap`。
 
