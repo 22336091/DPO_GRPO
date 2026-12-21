@@ -1,6 +1,6 @@
 # 题目五 · GSM8K 上的 DPO 与 GRPO 比较
 
-从 Qwen2.5-0.5B Base 训练一次 SFT 并合并 LoRA。DPO 和 GRPO 共享该模型、对齐题池和[答案验证器](src/common.py)。比较三种方法的通过率、格式有效率、pass@1、pass@4 和 GPU 成本。[实验梳理](实验梳理.md) 汇总全部 4 组 3 种子实验配置与结果，运行参数以 [configs/main.json](configs/main.json) 为准。
+从 Qwen2.5-0.5B Base 训练一次 SFT 并合并 LoRA。DPO 和 GRPO 共享该模型、对齐题池和[答案验证器](src/common.py)。比较三种方法的通过率、格式有效率、pass@1、pass@4 和 GPU 成本。[实验梳理](实验梳理.md) 汇总全部 5 组 3 种子实验配置与结果，[验证器误判率及奖励一致性分析](验证器误判率及奖励一致性分析.md) 汇总主实验验证器复算、抽样审阅、GRPO 全对/全错信号与 26 个代表性案例，运行参数以 [configs/main.json](configs/main.json) 为准。
 
 ## 1. 环境
 
@@ -108,6 +108,18 @@ python -m scripts.grpo_lr_sweep --seeds 42 43 44 --gpus 0,1,2,3 --allow-test
 
 结果保存在 `outputs/grpo_lr_sweep_seed<种子>/`，汇总表为 `comparison_validation.csv` 和 `comparison_test.csv`，各学习率逐更新步指标（含 `is_off_policy`、`kl`、`clip_ratio`、`grad_norm`）保存在 `<lr>_updates.csv`。
 
+### GRPO 同题采样数消融（Seeds 42 / 43 / 44，G = 2 / 4 / 8 / 16）
+
+复用对应种子的主实验 `sft/model`、`lr=5e-6` 与 `G=4` 基线（`outputs/main*`），通过配置项 `grpo.num_generations` 扫描 `G ∈ {2, 8, 16}`（对应配置 `configs/grpo_g{2,8,16}*.json`），同时保持顶层 `num_generations=4` 使所有组在验证/测试集上按统一的 `Pass@4` 口径评测。四卡下固定单次全局采样批量 `128` 条回答（每卡 32 条，`grpo_generation_questions_per_batch` 分别为 `16 / 8 / 4 / 2`）、每步更新 `4` 道题（`target_global_batch_size` 分别为 `8 / 16 / 32 / 64`）与 `625` 步优化，使显存开销持平且变量唯一受控：
+
+```sh
+python -m scripts.grpo_group_sweep --seeds 42 43 44 --gpus 0,1,2,3
+# 冻结后补充官方测试集评测（已完成阶段自动跳过）
+python -m scripts.grpo_group_sweep --seeds 42 43 44 --gpus 0,1,2,3 --allow-test
+```
+
+结果保存在 `outputs/grpo_group_sweep_seed<种子>/`，汇总表为 `comparison_validation.csv` 和 `comparison_test.csv`（自动并入复用的 `g4` 基线，含全错/全对/零方差率、有效题利用率 `mixed_group_rate`、组内奖励标准差均值 `mean_group_reward_std` 及全零优化步数 `zero_advantage_updates`），各组逐更新步记录保存在 `g{2,4,8,16}_updates.csv`。
+
 ## 3. 多卡与显存
 
 `--gpus` 是逗号分隔的物理编号列表，可放在 GPU 子命令之前或之后。显式传参会设置 CUDA_VISIBLE_DEVICES，请只传获分配的卡。不传时使用当前可见列表的第一张卡，未设置列表时使用 0。多卡命令内部自动调用 torchrun，无需再套一层启动器。
@@ -158,7 +170,7 @@ python -m src audit-score --key "$r/audit-sample/private_key.jsonl" --annotation
 
 ## 5. 按任务书第六节提交
 
-仓库根目录对应 `组号_题目编号_项目简称/`，打包时改用实际组号或个人姓名，题目编号为 5。另有任务书 PDF 和执行计划作为工作参考。
+仓库根目录对应 `组号_题目编号_项目简称/`，打包时改用实际组号或个人姓名，题目编号为 5。另有任务书 PDF、[实验梳理](实验梳理.md) 和 [验证器误判率及奖励一致性分析](验证器误判率及奖励一致性分析.md) 作为分析与复现参考。
 
 | 路径 | 内容 |
 | --- | --- |

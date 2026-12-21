@@ -116,14 +116,19 @@ def aggregate(args, config):
     dump_json(args.out / "paired_bootstrap.json", intervals)
 
     histogram = grpo_metrics["group_reward_histogram"]
+    grpo_group_size = grpo_metrics.get("num_generations") or (
+        grpo_metrics["generated_answers"] // grpo_metrics["group_count"]
+        if grpo_metrics.get("group_count") else count
+    )
     def relative_gap(key):
         smaller, larger = sorted(row[key] for row in results if row["method"] != "sft")
         return (larger - smaller) / smaller if smaller else None
 
     dump_json(args.out / "comparison.json", {
         "dpo_pair_count": pair_metrics["pair_count"], "dpo_mixed_group_rate": pair_metrics["mixed_group_rate"],
-        "grpo_group_count": grpo_metrics["group_count"], "grpo_reward_histogram": histogram,
-        "grpo_zero_variance_rate": (histogram.get("0", 0) + histogram.get(str(count), 0)) / grpo_metrics["group_count"],
+        "grpo_group_count": grpo_metrics["group_count"], "grpo_num_generations": grpo_group_size,
+        "grpo_reward_histogram": histogram,
+        "grpo_zero_variance_rate": (histogram.get("0", 0) + histogram.get(str(grpo_group_size), 0)) / grpo_metrics["group_count"],
         "relative_wall_time_gap": relative_gap("train_wall_seconds"),
         "relative_gpu_hour_gap": relative_gap("train_gpu_hours"),
     })

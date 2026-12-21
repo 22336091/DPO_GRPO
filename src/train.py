@@ -296,12 +296,19 @@ def group_stats(out, expected_ids):
                 generated_tokens=generated, truncated=truncated)
 
 
+def grpo_num_generations(config):
+    size = config["grpo"].get("num_generations", config["num_generations"])
+    if type(size) is not int or size < 2:
+        raise ValueError("grpo.num_generations must be an integer >= 2")
+    return size
+
+
 def batch_settings(config, method, questions):
     settings = config[method].copy()
     micro = settings["per_device_train_batch_size"]
     workers = parallel.world_size()
-    group = config["num_generations"] if method == "grpo" else 1
-    if micro < 1 or (method == "grpo" and (group < 2 or group % micro)):
+    group = settings.pop("num_generations", config["num_generations"]) if method == "grpo" else 1
+    if micro < 1 or (method == "grpo" and (type(group) is not int or group < 2 or group % micro)):
         raise ValueError("Use a positive microbatch dividing the GRPO group size (at least 2)")
     if method == "grpo" and questions % workers:
         raise ValueError(f"GRPO needs a multiple of {workers} questions. Use matching --limit for pairs, dpo and grpo.")
@@ -427,7 +434,7 @@ def train(args, config, rows, probe, pairs=None):
         stats["pair_count"] = len(pairs)
     else:
         check_prompt_lengths(rows, tokenizer, config["max_prompt_length"])
-        size = config["num_generations"]
+        size = grpo_num_generations(config)
         questions_per_batch = config.get("grpo_generation_questions_per_batch", 1)
         if type(questions_per_batch) is not int or questions_per_batch < 1:
             raise ValueError("grpo_generation_questions_per_batch must be a positive integer")
@@ -475,6 +482,7 @@ def train(args, config, rows, probe, pairs=None):
         stats["first_logged_kl"] = first_log.get("kl")
     stats["policy_training_tokens"] = int(parallel.reduce_values([trainer.training_tokens], "SUM")[0])
     if method == "grpo":
+        stats["num_generations"] = size
         stats["generation_batch_size"] = generation_batch
         stats["rollout_count"] = int(parallel.reduce_values([trainer.rollout_count], "MAX")[0])
         stats["rollout_scoring_reference_wall_seconds"] = parallel.reduce_values(
@@ -484,7 +492,7 @@ def train(args, config, rows, probe, pairs=None):
         return
     if method == "grpo":
         stats.update(group_stats(args.out, stats["question_ids"] * args.epochs))
-        stats["generated_answers"] = stats["group_count"] * config["num_generations"]
+        stats["generated_answers"] = stats["group_count"] * size
 
     target = args.out / ("model" if method == "sft" else "adapter")
     if method == "sft":
