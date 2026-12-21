@@ -39,18 +39,29 @@ def gold_for(row):
     return format(value, "f") if value is not None else None
 
 
-def record_completion(tokenizer, ids, gold, limit):
+def record_completion(tokenizer, ids, gold, limit, stop_strings=None):
     eos = tokenizer.eos_token_id
     ended = eos in ids
     if ended:
         ids = ids[:ids.index(eos) + 1]
     text = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-    return {
+    stopped = False
+    if stop_strings:
+        positions = [text.find(marker) for marker in stop_strings if marker in text]
+        if positions:
+            text = text[:min(positions)]
+            ids = tokenizer.encode(text, add_special_tokens=False)
+            ended = False
+            stopped = True
+    row = {
         "completion": text, "token_ids": ids, "generated_tokens": len(ids),
-        "hit_limit": len(ids) == limit, "ended_with_eos": ended,
-        "truncated": not ended and len(ids) >= limit,
+        "hit_limit": not stopped and len(ids) == limit, "ended_with_eos": ended,
+        "truncated": not ended and not stopped and len(ids) >= limit,
         **score(text, gold),
     }
+    if stop_strings:
+        row["stopped_on_stop_string"] = stopped
+    return row
 
 
 def check_prompt_lengths(rows, tokenizer, limit):
@@ -63,18 +74,19 @@ def check_prompt_lengths(rows, tokenizer, limit):
 
 
 @torch.inference_mode()
-def generate(model, tokenizer, rows, config, count, sample):
-    prompts = [prompt_for(row["question"]) for row in rows for _ in range(count)]
+def generate(model, tokenizer, rows, config, count, sample, examples=None, stop_strings=None):
+    prompts = [prompt_for(row["question"], examples) for row in rows for _ in range(count)]
     encoded = tokenizer(prompts, return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
     options = {"temperature": config["temperature"], "top_p": config["top_p"], "top_k": config["top_k"]} if sample else {}
     settings = GenerationConfig(
         max_new_tokens=config["max_completion_length"], do_sample=sample, use_cache=True,
         eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id, **options,
     )
-    tokens = model.generate(**encoded, generation_config=settings)
+    extra = {"tokenizer": tokenizer, "stop_strings": list(stop_strings)} if stop_strings else {}
+    tokens = model.generate(**encoded, generation_config=settings, **extra)
     completions = tokens[:, encoded.input_ids.shape[1]:].tolist()
     return [
-        [record_completion(tokenizer, ids, gold_for(row), settings.max_new_tokens)
+        [record_completion(tokenizer, ids, gold_for(row), settings.max_new_tokens, stop_strings=stop_strings)
          for ids in completions[index * count:(index + 1) * count]]
         for index, row in enumerate(rows)
     ]

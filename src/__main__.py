@@ -27,8 +27,10 @@ def parser():
             command.add_argument("--gpus", type=parallel.gpu_list, default=argparse.SUPPRESS,
                                  help="Comma-separated GPU indices, default: first visible GPU")
             command.add_argument("--data", type=Path, default=Path("data/gsm8k"))
-        if name in {"pairs", "dpo", "grpo", "evaluate"}:
+        if name in {"pairs", "dpo", "grpo"}:
             command.add_argument("--sft", type=Path, required=True)
+        if name == "evaluate":
+            command.add_argument("--sft", type=Path, help="Model directory (defaults to manifest base model for --method base)")
         if name in {"pairs", "dpo", "grpo", "sft"}:
             command.add_argument("--limit", type=int, help="Use a fixed prefix of the applicable training split")
         if name in {"dpo", "grpo", "sft"}:
@@ -39,8 +41,9 @@ def parser():
             command.add_argument("--validate-thirds", action="store_true", help="Validate at 1/3 and 2/3 of optimizer steps")
         if name == "evaluate":
             command.add_argument("--split", choices=["validation", "test"], default="validation")
-            command.add_argument("--method", choices=["sft", "dpo", "grpo"], required=True)
+            command.add_argument("--method", choices=["base", "sft", "dpo", "grpo"], required=True)
             command.add_argument("--adapter", type=Path)
+            command.add_argument("--few-shot", type=Path, help="Optional JSONL of few-shot demonstrations")
             command.add_argument("--allow-test", action="store_true", help="Enable test after freezing the experiment")
         if name in {"dpo", "aggregate"}:
             command.add_argument("--pairs", type=Path, required=True, help="Offline sampling run directory")
@@ -92,8 +95,12 @@ def run(args, config):
         return
 
     if command == "evaluate":
-        if (args.method == "sft") != (args.adapter is None):
+        if args.method in {"base", "sft"} and args.adapter is not None:
+            raise ValueError("Do not provide --adapter for base or SFT evaluation")
+        if args.method in {"dpo", "grpo"} and args.adapter is None:
             raise ValueError("Provide --adapter for DPO and GRPO")
+        if args.method != "base" and args.sft is None:
+            raise ValueError("Provide --sft for SFT, DPO and GRPO evaluation")
         if args.split == "test" and not args.allow_test:
             raise ValueError("Official test requires --allow-test after the experiment is frozen")
     if getattr(args, "rounds", 1) < 1:

@@ -8,11 +8,11 @@ from peft import PeftModel
 from transformers import set_seed
 
 from . import parallel
-from .common import checkpoint_hash, dump_json, prompt_for, write_row
+from .common import checkpoint_hash, dump_json, file_hash, prompt_for, read_json, read_rows, score, write_row
 from .runtime import check_prompt_lengths, generate, gold_for, measure, model_at, precision, tokenizer_at
 
 
-def batch_groups(out, model, tokenizer, rows, config, count, sample, *, stage):
+def batch_groups(out, model, tokenizer, rows, config, count, sample, *, stage, examples=None, stop_strings=None):
     # Older run configurations shared one batch size for sampling and evaluation.
     batch_size = config.get(f"{stage}_generation_questions_per_batch", config.get("generation_questions_per_batch"))
     if type(batch_size) is not int or batch_size < 1:
@@ -22,7 +22,10 @@ def batch_groups(out, model, tokenizer, rows, config, count, sample, *, stage):
     with parallel.shard(out, name).open("w", encoding="utf-8") as stream:
         for start in range(0, len(local), batch_size):
             batch = local[start:start + batch_size]
-            groups = generate(model, tokenizer, batch, config, count, sample)
+            groups = generate(
+                model, tokenizer, batch, config, count, sample,
+                examples=examples, stop_strings=stop_strings,
+            )
             for row, answers in zip(batch, groups, strict=True):
                 if len(answers) != count:
                     raise ValueError(f"Unexpected generation count for {row['id']}")
@@ -110,36 +113,57 @@ def sample_pairs(args, config, rows):
 
 def evaluate(args, config, rows):
     dtype = precision()
-    tokenizer = tokenizer_at(args.sft)
-    model = model_at(args.sft, tokenizer, dtype).cuda()
-    sft_sha = checkpoint_hash(args.sft)
+    model_path = args.sft
+    if model_path is None:
+        model_path = read_json(args.data / "manifest.json")["model_dir"]
+    tokenizer = tokenizer_at(model_path)
+    model = model_at(model_path, tokenizer, dtype).cuda()
+    sft_sha = checkpoint_hash(model_path)
     adapter_sha = None
     if args.adapter:
-        from .common import read_json
-
         adapter_sha = checkpoint_hash(args.adapter)
         training = read_json(args.adapter.parent / "metrics.json")
         if training["parent_sha"] != sft_sha or training["method"] != args.method:
             raise ValueError("Adapter method or SFT parent does not match")
         model = PeftModel.from_pretrained(model, args.adapter)
+    examples = None
+    stop_strings = None
+    few_shot_path = getattr(args, "few_shot", None)
+    if few_shot_path is not None:
+        examples = read_rows(few_shot_path)
+        if not examples:
+            raise ValueError(f"Empty few-shot file: {few_shot_path}")
+        for item in examples:
+            if score(item["completion"], item["gold"])["reward"] != 1:
+                raise ValueError(f"Few-shot example does not pass verifier: {item.get('id')}")
+        stop_strings = ["\nQuestion:"]
     model.eval()
-    stats = {"split": args.split, "method": args.method, "sft_sha": sft_sha,
-             "adapter_sha": adapter_sha, "phases": {}}
+    stats = {
+        "split": args.split, "method": args.method, "sft_sha": sft_sha,
+        "adapter_sha": adapter_sha, "few_shot_count": len(examples) if examples else 0,
+        "few_shot_ids": [item["id"] for item in examples] if examples else [],
+        "few_shot_sha256": file_hash(few_shot_path) if few_shot_path is not None else None,
+        "stop_strings": stop_strings or [], "phases": {},
+    }
 
     with measure(stats["phases"], "evaluation"):
-        predict(args.out, model, tokenizer, rows, config)
-    if parallel.rank() == 0:
-        dump_json(args.out / "metrics.json", stats)
+        predict(args.out, model, tokenizer, rows, config, examples=examples, stop_strings=stop_strings)
+    if parallel.rank() != 0:
+        return
+    dump_json(args.out / "metrics.json", stats)
 
 
-def predict(out, model, tokenizer, rows, config):
+def predict(out, model, tokenizer, rows, config, examples=None, stop_strings=None):
     for mode, count in (("greedy", 1), ("sample", config["num_generations"])):
         # Generation samples with the local PyTorch generator only.
         seed = config["eval_seed"] + parallel.rank()
         torch.random.default_generator.manual_seed(seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed(seed)
-        groups = batch_groups(out, model, tokenizer, rows, config, count, mode == "sample", stage="eval")
+        groups = batch_groups(
+            out, model, tokenizer, rows, config, count, mode == "sample",
+            stage="eval", examples=examples, stop_strings=stop_strings,
+        )
         if parallel.rank() != 0:
             continue
         with (out / "predictions.jsonl").open("a", encoding="utf-8") as stream:

@@ -9,12 +9,18 @@ NUMBER = re.compile(r"[+-]?(?:(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?|\
 CALCULATOR = re.compile(r"<<[^>]*>>")
 
 
-def prompt_for(question):
-    return (
+def prompt_for(question, examples=None):
+    header = (
         "Solve the following math problem. Show your work.\n"
         "End with one line in the form #### <number>.\n\n"
-        f"Question: {question}\nSolution:\n"
     )
+    if not examples:
+        return f"{header}Question: {question}\nSolution:\n"
+    shots = "\n\n".join(
+        f"Question: {item['question']}\nSolution:\n{item['completion']}"
+        for item in examples
+    )
+    return f"{header}{shots}\n\nQuestion: {question}\nSolution:\n"
 
 
 def decimal_number(text):
